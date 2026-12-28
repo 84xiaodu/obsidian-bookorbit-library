@@ -27,14 +27,6 @@ npm run build
 
 构建后的 `main.js` 和 `styles.css` 位于仓库根目录，可与 `manifest.json` 一起安装。
 
-## 自动发布
-
-GitHub Actions 工作流（`.github/workflows/release.yml`）支持三种发布方式，自动附带 `main.js`、`manifest.json`、`styles.css`、手动安装 ZIP 及 `SHA256SUMS.txt`：
-
-1. **推送到 `main` 自动发布**：本地运行 `npm run version:bump -- patch|minor|major`（同步更新 `manifest.json` 与 `versions.json`）并合并/推送到 `main`，工作流检测到新版本尚无 tag 时会自动完成构建、测试、打 tag 并发布 GitHub Release。
-2. **Actions 一键发版**：在 GitHub Actions 页面手动运行 **CI and Auto Release**，选择 `patch` / `minor` / `major` 自动递增版本并提交、打 tag、发布 Release（支持勾选 Pre-release）。
-3. **打 tag 发布**：手动推送与 `manifest.json` 一致的语义化版本号 tag（如 `1.1.0`）。
-
 ## 许可证
 
 插件自有代码采用 [MIT 许可证](LICENSE)。阅读器使用 [Foliate.js](vendor/foliate/README.md)、[PDF.js](https://github.com/mozilla/pdf.js) 和 [zip.js](https://github.com/gildas-lormeau/zip.js)。第三方代码、PDF CMap 及字体的许可正文随 `main.js` 提供。
