@@ -189,7 +189,7 @@ jobs:
 
   publish:
     needs: [package]
-    if: needs.package.outputs.publish == 'true'
+    if: always() && needs.package.result == 'success' && needs.package.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
