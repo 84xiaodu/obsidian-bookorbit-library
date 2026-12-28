@@ -269,6 +269,14 @@ jobs:
               --notes-file release-notes.md
           fi
 
+          if [[ "$PRERELEASE" != true ]]; then
+            if gh api "repos/$GH_REPO/git/ref/tags/latest" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$SOURCE_COMMIT" -F force=true >/dev/null
+            else
+              gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/latest" -f sha="$SOURCE_COMMIT" >/dev/null
+            fi
+          fi
+
           url=$(gh release view "$VERSION" --json url --jq '.url')
           {
             echo "### BookOrbit Library $VERSION 已发布"
@@ -276,6 +284,9 @@ jobs:
             echo "- Release: $url"
             echo "- Commit: \`$SOURCE_COMMIT\`"
             echo "- Min Obsidian: \`$MIN_APP_VERSION\`"
+            if [[ "$PRERELEASE" != true ]]; then
+              echo "- Rolling tag: \`latest\` → \`$SOURCE_COMMIT\`"
+            fi
             echo ""
             echo '```'
             cat SHA256SUMS.txt
