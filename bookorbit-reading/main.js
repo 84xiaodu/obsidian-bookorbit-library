@@ -3,10 +3,27 @@ const http = require("http");
 const https = require("https");
 const { createHash, randomUUID } = require("crypto");
 const { READER, READER_PANEL, ReaderView, ReadingPanel, ReadingStore } = require("./reader.js");
+const { CompanionBridge, DEFAULT_PORT } = require("./companion-bridge.js");
+const { CompanionController } = require("./companion-panel.js");
 
 const VIEW = "bookorbit-library-shelf";
 const API_PATH = "/api/v1";
-const DEFAULTS = { endpoint: "", mode: "key", username: "", accountId: null, folder: "BookOrbit" };
+const DEFAULTS = {
+  endpoint: "",
+  mode: "key",
+  username: "",
+  accountId: null,
+  folder: "BookOrbit",
+  companionEnabled: true,
+  companionPort: DEFAULT_PORT,
+  companionBackend: "agy",
+  companionModel: "",
+  companionSpoilerGuard: true,
+  companionNotesFolder: "",
+  companionAgyWorkspace: "",
+  companionAgyPath: "",
+  companionClaudePath: "",
+};
 const FORMATS = ["epub", "kepub", "pdf"];
 const BOOK_LIMIT = 256 * 1024 * 1024;
 const PAGE_SIZE = 24;
@@ -715,6 +732,82 @@ class LibrarySettings extends PluginSettingTab {
           new Notice("BookOrbit 连接成功，设置已保存。");
         }
       }));
+
+    new Setting(this.containerEl).setName("伴读").setHeading();
+    const companionDraft = {
+      companionEnabled: plugin.settings.companionEnabled !== false,
+      companionPort: plugin.settings.companionPort ?? DEFAULT_PORT,
+      companionBackend: plugin.settings.companionBackend === "claude" ? "claude" : "agy",
+      companionModel: plugin.settings.companionModel || "",
+      companionSpoilerGuard: plugin.settings.companionSpoilerGuard !== false,
+      companionNotesFolder: plugin.settings.companionNotesFolder || "",
+      companionAgyWorkspace: plugin.settings.companionAgyWorkspace || "",
+      companionAgyPath: plugin.settings.companionAgyPath || "",
+      companionClaudePath: plugin.settings.companionClaudePath || "",
+    };
+
+    new Setting(this.containerEl).setName("启用伴读本地服务")
+      .setDesc("仅监听本机 127.0.0.1，为 agy / Claude Code 提供 MCP 与 SSE 伴读接口。")
+      .addToggle(toggle => toggle.setValue(companionDraft.companionEnabled)
+        .onChange(value => { companionDraft.companionEnabled = value; }));
+
+    new Setting(this.containerEl).setName("监听端口")
+      .setDesc(`本地伴读服务端口，默认 ${DEFAULT_PORT}。`)
+      .addText(input => input.setPlaceholder(String(DEFAULT_PORT))
+        .setValue(String(companionDraft.companionPort))
+        .onChange(value => { companionDraft.companionPort = value; }));
+
+    new Setting(this.containerEl).setName("默认后端")
+      .setDesc("选择点击「启动伴读」时使用的 AI 伴读后端。")
+      .addDropdown(dropdown => dropdown.addOption("agy", "agy").addOption("claude", "Claude Code")
+        .setValue(companionDraft.companionBackend)
+        .onChange(value => { companionDraft.companionBackend = value; }));
+
+    new Setting(this.containerEl).setName("模型名（可选）")
+      .setDesc("留空则使用后端默认模型。")
+      .addText(input => input.setPlaceholder("留空使用默认模型")
+        .setValue(companionDraft.companionModel)
+        .onChange(value => { companionDraft.companionModel = value; }));
+
+    new Setting(this.containerEl).setName("防剧透保护")
+      .setDesc("开启后，伴读工具默认只能读取你最远已读位置之前的内容。")
+      .addToggle(toggle => toggle.setValue(companionDraft.companionSpoilerGuard)
+        .onChange(value => { companionDraft.companionSpoilerGuard = value; }));
+
+    new Setting(this.containerEl).setName("伴读笔记目录")
+      .setDesc("留空默认保存在 <下载文件夹>/伴读。")
+      .addText(input => input.setPlaceholder(`${plugin.settings.folder || "BookOrbit"}/伴读`)
+        .setValue(companionDraft.companionNotesFolder)
+        .onChange(value => { companionDraft.companionNotesFolder = value; }));
+
+    new Setting(this.containerEl).setName("agy 受信任工作区路径")
+      .setDesc("用于生成 .agents/agents/bookorbit-companion.md 的目录；留空则使用临时工作区。")
+      .addText(input => input.setPlaceholder("/path/to/workspace")
+        .setValue(companionDraft.companionAgyWorkspace)
+        .onChange(value => { companionDraft.companionAgyWorkspace = value; }));
+
+    new Setting(this.containerEl).setName("自定义 agy 可执行路径")
+      .setDesc("留空默认从 PATH 查找 agy。")
+      .addText(input => input.setPlaceholder("agy")
+        .setValue(companionDraft.companionAgyPath)
+        .onChange(value => { companionDraft.companionAgyPath = value; }));
+
+    new Setting(this.containerEl).setName("自定义 claude 可执行路径")
+      .setDesc("留空默认从 PATH 查找 claude。")
+      .addText(input => input.setPlaceholder("claude")
+        .setValue(companionDraft.companionClaudePath)
+        .onChange(value => { companionDraft.companionClaudePath = value; }));
+
+    new Setting(this.containerEl).setName("应用伴读设置")
+      .setDesc("保存伴读配置并按需重启本地伴读服务。")
+      .addButton(button => button.setButtonText("保存伴读设置").setCta().onClick(async () => {
+        try {
+          await plugin.saveCompanionSettings(companionDraft);
+          new Notice("伴读设置已保存。");
+        } catch (error) {
+          new Notice(error.message, 8500);
+        }
+      }));
   }
 }
 
@@ -759,21 +852,116 @@ module.exports = class BookOrbitLibrary extends Plugin {
       if (!checking) void this.openReadingPanel(reader);
       return true;
     } });
+    this.addCommand({ id: "reading-companion", name: "阅读器：打开伴读面板", checkCallback: checking => {
+      const reader = workspace.getActiveViewOfType(ReaderView) ?? this.panelReader;
+      if (!reader || reader.closed) return false;
+      if (!checking) void this.openReadingPanel(reader, "companion");
+      return true;
+    } });
     this.addCommand({ id: "reading-highlight", name: "阅读器：为选中文字添加标注", checkCallback: checking => {
       const reader = workspace.getActiveViewOfType(ReaderView);
       if (!reader?.selected || reader.closed) return false;
       if (!checking) reader.editSelection();
       return true;
     } });
+    this.companion = new CompanionController(this);
+    if (this.settings.companionEnabled !== false) {
+      void this.ensureCompanionBridge().catch(error => {
+        new Notice("伴读本地服务启动失败：" + error.message, 8500);
+      });
+    }
     try { await this.refreshLocal(); }
     catch (error) { this.setStatus(error.message, true); }
   }
 
   onunload() {
     this.controller.abort();
+    this.companion?.stop();
+    void this.bridge?.stop().catch(() => {});
+    this.bridge = null;
     this.app.workspace.detachLeavesOfType(READER_PANEL);
     this.app.workspace.detachLeavesOfType(READER);
     this.app.workspace.detachLeavesOfType(VIEW);
+  }
+
+  getActiveReader() {
+    const active = this.app.workspace.getActiveViewOfType(ReaderView);
+    if (active && !active.closed) return active;
+    if (this.panelReader && !this.panelReader.closed) return this.panelReader;
+    const any = this.app.workspace.getLeavesOfType(READER)
+      .map(leaf => leaf.view)
+      .find(view => view instanceof ReaderView && !view.closed);
+    return any || null;
+  }
+
+  async ensureCompanionBridge() {
+    if (this.controller.signal.aborted) return null;
+    if (this.bridge?.server) return this.bridge;
+    const port = Number.isInteger(this.settings.companionPort) && this.settings.companionPort >= 1 && this.settings.companionPort <= 65535
+      ? this.settings.companionPort
+      : DEFAULT_PORT;
+    const bridge = new CompanionBridge({
+      port,
+      pluginDir: this.companion?.getPluginDir(),
+      vaultPath: this.companion?.getVaultPath(),
+      getActiveReader: () => this.getActiveReader(),
+      onSay: (payload, reader) => this.companion.receiveSay(payload, reader),
+      onAppendNote: (payload, reader) => this.companion.appendNote(payload, reader),
+      onStatusChange: snapshot => this.companion?.onBridgeStatus(snapshot),
+    });
+    this.bridge = bridge;
+    try {
+      await bridge.start();
+      return bridge;
+    } catch (error) {
+      if (this.bridge === bridge) this.bridge = null;
+      await bridge.stop().catch(() => {});
+      throw error;
+    }
+  }
+
+  async restartCompanionBridge() {
+    this.companion?.stopRunner();
+    if (this.bridge) {
+      const old = this.bridge;
+      this.bridge = null;
+      await old.stop().catch(() => {});
+    }
+    if (this.settings.companionEnabled !== false) {
+      await this.ensureCompanionBridge();
+    }
+    this.renderReadingPanel();
+  }
+
+  async saveCompanionSettings(draft) {
+    const portText = String(draft.companionPort ?? DEFAULT_PORT).trim();
+    const port = Number(portText);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      throw new Error("伴读监听端口须为 1024 - 65535 之间的整数。");
+    }
+    const notesFolder = String(draft.companionNotesFolder || "").trim()
+      ? folderFrom(draft.companionNotesFolder)
+      : "";
+    const previousEnabled = this.settings.companionEnabled !== false;
+    const previousPort = this.settings.companionPort ?? DEFAULT_PORT;
+    this.settings = {
+      ...this.settings,
+      companionEnabled: Boolean(draft.companionEnabled),
+      companionPort: port,
+      companionBackend: draft.companionBackend === "claude" ? "claude" : "agy",
+      companionModel: String(draft.companionModel || "").trim(),
+      companionSpoilerGuard: Boolean(draft.companionSpoilerGuard),
+      companionNotesFolder: notesFolder,
+      companionAgyWorkspace: String(draft.companionAgyWorkspace || "").trim(),
+      companionAgyPath: String(draft.companionAgyPath || "").trim(),
+      companionClaudePath: String(draft.companionClaudePath || "").trim(),
+    };
+    await this.saveData({ settings: this.settings, snapshot: this.snapshot });
+    if (previousEnabled !== this.settings.companionEnabled || previousPort !== this.settings.companionPort) {
+      await this.restartCompanionBridge();
+    } else {
+      this.renderReadingPanel();
+    }
   }
 
   storage(settings = this.settings) {
@@ -813,7 +1001,7 @@ module.exports = class BookOrbitLibrary extends Plugin {
     if (!Number.isSafeInteger(me?.id) || me.id < 1) throw new Error("BookOrbit 未返回有效的账号信息。");
     await client.page(0, 1);
     this.controller.signal.throwIfAborted();
-    const settings = { endpoint, mode, username: typeof me.username === "string" ? me.username : username, accountId: me.id, folder };
+    const settings = { ...this.settings, endpoint, mode, username: typeof me.username === "string" ? me.username : username, accountId: me.id, folder };
     const key = secretKey(settings);
     const snapshot = existing === client && me.id === this.settings.accountId ? this.snapshot : null;
     const local = await this.storage(settings).files();

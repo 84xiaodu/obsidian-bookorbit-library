@@ -101,7 +101,7 @@ async function main() {
     bundle: true,
     platform: "browser",
     target: "chrome139",
-    external: ["obsidian", "http", "https", "crypto", "fs", "path"],
+    external: ["obsidian", "http", "https", "crypto", "fs", "path", "os", "child_process", "url"],
     banner: { js: notices.join("\n") },
     legalComments: "inline",
     plugins: [enginePatches, pdfAssets],

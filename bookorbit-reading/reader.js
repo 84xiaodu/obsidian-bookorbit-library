@@ -2,6 +2,8 @@ const { ItemView, Menu, Modal, Notice, Setting, TFile, TFolder, normalizePath, s
 const { randomUUID, createHash } = require("crypto");
 const fs = require("fs").promises;
 const path = require("path");
+const { updateFurthest } = require("./book-content.js");
+const { renderCompanionTab } = require("./companion-panel.js");
 
 const READER = "bookorbit-library-reader";
 const READER_PANEL = "bookorbit-library-reader-panel";
@@ -221,6 +223,16 @@ class EpubReader {
     element.addEventListener("relocate", ({ detail }) => {
       const label = detail.tocItem?.label;
       const progress = Number.isFinite(detail.fraction) ? Math.round(detail.fraction * 100) + "%" : "";
+      const renderer = element.renderer;
+      let inTo = 1;
+      if (renderer?.scrolled && Number.isFinite(renderer.end) && Number.isFinite(renderer.viewSize) && renderer.viewSize > 0) {
+        inTo = Math.min(1, Math.max(0, renderer.end / renderer.viewSize));
+      } else if (Number.isFinite(renderer?.page) && Number.isFinite(renderer?.pages) && renderer.pages > 2) {
+        inTo = Math.min(1, Math.max(0, renderer.page / (renderer.pages - 2)));
+      }
+      if (Number.isSafeInteger(detail.section?.current)) {
+        view.recordFurthest({ sectionIndex: detail.section.current, inTo, fraction: detail.fraction, cfi: detail.cfi });
+      }
       view.setLocation([label, progress].filter(Boolean).join(" · "), detail.cfi, detail.fraction * 100, detail.reason !== "anchor");
       view.selectionChanged(null);
     });
@@ -441,6 +453,7 @@ class PdfReader {
     const y = this.area.scrollTop;
     const position = this.currentPosition();
     this.page = position.page;
+    this.view.recordFurthest({ page: this.page, totalPages: this.doc.numPages, fraction: this.page / this.doc.numPages });
     this.view.setLocation(`${this.page} / ${this.doc.numPages}`, position, this.page / this.doc.numPages * 100);
     const first = Math.max(0, this.indexAt(y) - 1);
     const last = Math.min(this.entries.length - 1, this.indexAt(y + this.area.clientHeight) + 1);
@@ -772,10 +785,13 @@ class ReaderView extends ItemView {
     this.pageArea = this.stage.createDiv({ cls: "bor-reader-page", attr: { "aria-label": "书籍正文" } });
     this.pageArea.tabIndex = 0;
     this.pageArea.addEventListener("keydown", event => this.handleArrow(event));
-    this.markButton = button(this.stage, "添加标注", "highlighter", () => this.editSelection());
+    this.selectionBar = this.stage.createDiv({ cls: "bor-selection-bar" });
+    this.selectionBar.hidden = true;
+    this.selectionBar.addEventListener("pointerdown", event => event.preventDefault());
+    this.markButton = button(this.selectionBar, "添加标注", "highlighter", () => this.editSelection());
     this.markButton.classList.add("bor-selection-action");
-    this.markButton.hidden = true;
-    this.markButton.addEventListener("pointerdown", event => event.preventDefault());
+    this.askButton = button(this.selectionBar, "问伴读", "message-square", () => this.askCompanionSelection());
+    this.askButton.classList.add("bor-selection-action");
     const foot = this.root.createDiv({ cls: "bor-reader-foot" });
     this.previous = iconButton(foot, "上一页", "chevron-left", () => this.move(-1));
     this.location = foot.createSpan({ cls: "bor-reader-location", attr: { role: "status" } });
@@ -1097,21 +1113,21 @@ class ReaderView extends ItemView {
 
   onResize() { this.hideSelectionControl(); }
 
-  hideSelectionControl() { if (this.markButton) this.markButton.hidden = true; }
+  hideSelectionControl() { if (this.selectionBar) this.selectionBar.hidden = true; }
 
   selectionChanged(selection, point) {
     this.selected = selection;
     this.hideSelectionControl();
-    if (!selection || !point || this.closed) return;
+    if (!selection || !point || this.closed || !this.selectionBar) return;
     const rect = this.stage.getBoundingClientRect();
     if (point.y < rect.top || point.y > rect.bottom || point.x < rect.left - 3 || point.x > rect.right + 3) return;
-    this.markButton.hidden = false;
-    const width = this.markButton.offsetWidth;
-    const height = this.markButton.offsetHeight;
+    this.selectionBar.hidden = false;
+    const width = this.selectionBar.offsetWidth;
+    const height = this.selectionBar.offsetHeight;
     const x = Math.min(rect.width - width - 6, Math.max(6, point.x - rect.left - width / 2));
     const y = Math.min(rect.height - height - 6, Math.max(6, point.y - rect.top + 7));
-    this.markButton.style.left = Math.max(0, x) + "px";
-    this.markButton.style.top = Math.max(0, y) + "px";
+    this.selectionBar.style.left = Math.max(0, x) + "px";
+    this.selectionBar.style.top = Math.max(0, y) + "px";
   }
 
   selectionMenu(event, document) {
@@ -1121,7 +1137,60 @@ class ReaderView extends ItemView {
     const frame = document.defaultView.frameElement?.getBoundingClientRect();
     const menu = new Menu();
     menu.addItem(item => item.setTitle("添加标注").setIcon("highlighter").onClick(() => this.editSelection()));
+    menu.addItem(item => item.setTitle("问伴读").setIcon("message-square").onClick(() => this.askCompanionSelection()));
     menu.showAtPosition({ x: event.clientX + (frame?.left ?? 0), y: event.clientY + (frame?.top ?? 0) });
+  }
+
+  askCompanionSelection() {
+    if (!this.selected || this.closed) return;
+    const selection = { ...this.selected };
+    this.selectionChanged(null);
+    void (async () => {
+      try {
+        await this.openPanel("companion");
+        if (!this.plugin.companion) throw new Error("伴读模块尚未就绪。");
+        await this.plugin.companion.ask(this, {
+          text: "请结合上下文解释这段选中内容。",
+          selection,
+          kind: "selection",
+        });
+      } catch (error) {
+        this.fail(error);
+      }
+    })();
+  }
+
+  recordFurthest(sample) {
+    if (this.closed || !sample) return;
+    if (this.format === "epub") {
+      if (Number.isSafeInteger(sample.sectionIndex)) this.currentSectionIndex = sample.sectionIndex;
+      if (Number.isFinite(sample.inTo)) this.currentSectionInTo = sample.inTo;
+    }
+    if (!this.state) return;
+    const changed = updateFurthest(this, sample);
+    if (changed) {
+      clearTimeout(this.positionTimer);
+      this.positionTimer = setTimeout(() => {
+        this.positionTimer = null;
+        void this.persist().catch(error => this.fail(error));
+      }, 650);
+    }
+  }
+
+  jumpToLocation(target) {
+    if (!this.engine || !target || this.closed) return;
+    if (this.format === "pdf") {
+      const page = Number.isSafeInteger(target.page) ? target.page : null;
+      if (page != null) void this.engine.goTo(page).catch(error => this.fail(error));
+      return;
+    }
+    if (typeof target.cfi === "string" && target.cfi) {
+      void this.engine.goTo(target.cfi).catch(error => this.fail(error));
+      return;
+    }
+    if (Number.isSafeInteger(target.section) && target.section >= 0) {
+      void this.engine.goTo(target.section).catch(error => this.fail(error));
+    }
   }
 
   editSelection() {
@@ -1303,8 +1372,10 @@ class ReadingPanel extends ItemView {
     this.tabs = this.root.createDiv({ cls: "bor-panel-tabs", attr: { role: "group", "aria-label": "阅读侧栏" } });
     this.markTab = this.tabs.createEl("button", { text: "标注", attr: { type: "button" } });
     this.tocTab = this.tabs.createEl("button", { text: "目录", attr: { type: "button" } });
+    this.companionTab = this.tabs.createEl("button", { text: "伴读", attr: { type: "button" } });
     this.markTab.addEventListener("click", () => this.select("marks"));
     this.tocTab.addEventListener("click", () => this.select("toc"));
+    this.companionTab.addEventListener("click", () => this.select("companion"));
     this.tools = this.root.createDiv({ cls: "bor-mark-tools" });
     this.pull = iconButton(this.tools, "读取云端标注", "refresh-cw", () => this.reader?.sync(false));
     this.push = iconButton(this.tools, "上传待同步标注", "upload", () => this.reader?.sync(true));
@@ -1333,30 +1404,41 @@ class ReadingPanel extends ItemView {
     if (reader?.closed) reader = null;
     const scroll = !resetScroll && this.reader === reader ? this.list.scrollTop : 0;
     this.reader = reader;
-    this.title.textContent = reader?.book?.title || "目录与标注";
+    this.title.textContent = reader?.book?.title || "目录与伴读";
     this.tabs.hidden = !reader;
     this.tools.hidden = !reader || reader.side !== "marks";
     this.list.empty();
+    this.list.classList.toggle("is-companion", Boolean(reader && reader.side === "companion"));
     if (!reader) {
       this.message.hidden = true;
-      this.list.createEl("p", { cls: "bor-panel-muted", text: "打开一本书后，这里会显示目录和标注。" });
+      this.list.createEl("p", { cls: "bor-panel-muted", text: "打开一本书后，这里会显示目录、标注与伴读。" });
       return;
     }
-    const showing = reader.side === "marks";
-    this.markTab.setAttribute("aria-pressed", String(showing));
-    this.tocTab.setAttribute("aria-pressed", String(!showing));
+    const side = ["marks", "toc", "companion"].includes(reader.side) ? reader.side : "marks";
+    const showingMarks = side === "marks";
+    const showingToc = side === "toc";
+    const showingCompanion = side === "companion";
+    this.markTab.setAttribute("aria-pressed", String(showingMarks));
+    this.tocTab.setAttribute("aria-pressed", String(showingToc));
+    this.companionTab.setAttribute("aria-pressed", String(showingCompanion));
     this.pull.disabled = reader.annotationsBusy || !reader.annotationApi;
     this.push.disabled = this.pull.disabled || !reader.fileId || !reader.state?.pending.some(mark => mark.fileId === reader.fileId);
     const marks = reader.marks();
     this.export.disabled = !marks.length;
     this.annotator.disabled = !reader.book || !this.plugin.local.has(reader.book.id) || !marks.some(mark => reader.canLocate(mark));
     const progress = reader.deleting ? "正在删除标注…" : reader.syncing ? "正在同步标注…" : reader.syncMessage || "";
-    this.message.textContent = showing ? progress : "";
+    this.message.textContent = showingMarks ? progress : "";
     this.message.hidden = !this.message.textContent;
-    if (showing) this.renderMarks(reader, marks);
-    else if (reader.contents.length) this.renderContents(reader, reader.contents, this.list);
-    else this.list.createEl("p", { text: "这本书没有可显示的目录。", cls: "bor-panel-muted" });
-    this.list.scrollTop = scroll;
+    if (showingMarks) {
+      this.renderMarks(reader, marks);
+      this.list.scrollTop = scroll;
+    } else if (showingToc) {
+      if (reader.contents.length) this.renderContents(reader, reader.contents, this.list);
+      else this.list.createEl("p", { text: "这本书没有可显示的目录。", cls: "bor-panel-muted" });
+      this.list.scrollTop = scroll;
+    } else {
+      renderCompanionTab(this, this.list, reader);
+    }
   }
 
   renderContents(reader, items, parent) {
