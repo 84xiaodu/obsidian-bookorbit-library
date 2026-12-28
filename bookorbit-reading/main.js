@@ -1,351 +1,129 @@
-const { ItemView, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, TFolder, normalizePath, setIcon } = require("obsidian");
-const http = require("http");
-const https = require("https");
-const { createHash, randomUUID } = require("crypto");
-const { READER, READER_PANEL, ReaderView, ReadingPanel, ReadingStore } = require("./reader.js");
+const { ItemView, Menu, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, TFolder, normalizePath, setIcon } = require("obsidian");
+const { randomUUID } = require("crypto");
+const fs = require("fs").promises;
+const path = require("path");
+const {
+  DEFAULTS,
+  BookOrbitApi,
+  endpointFrom,
+  folderFrom,
+  digest,
+  secretKey,
+  bookFileName,
+  formatBytes,
+} = require("./core.js");
+const { READER, READER_PANEL, ReaderView, ReadingPanel, ReadingStore, disposeEngines } = require("./reader.js");
 
 const VIEW = "bookorbit-library-shelf";
-const API_PATH = "/api/v1";
-const DEFAULTS = { endpoint: "", mode: "key", username: "", accountId: null, folder: "BookOrbit" };
-const FORMATS = ["epub", "kepub", "pdf"];
-const BOOK_LIMIT = 256 * 1024 * 1024;
 const PAGE_SIZE = 24;
+const COVER_CACHE_MAX = 300;
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
-function endpointFrom(value) {
-  let url;
-  try {
-    url = new URL(value.trim());
-  } catch {
-    throw new Error("请输入完整的 BookOrbit 地址。");
-  }
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-    throw new Error("地址须使用 HTTP 或 HTTPS，且不能含账号、查询参数或片段。");
-  }
-  let path = url.pathname.replace(/\/+$/, "");
-  // Older settings saved the catalog URL. Normalize it before constructing REST routes.
-  if (path.endsWith(API_PATH + "/opds")) path = path.slice(0, -5);
-  url.pathname = path.endsWith(API_PATH) ? path : path + API_PATH;
-  return url.href;
-}
-
-function folderFrom(value) {
-  const parts = value.trim().replace(/\\/g, "/").split("/");
-  if (parts.some(part => !part || part.startsWith(".") || /[<>:"|?*#^%\[\]\u0000-\u001f]/.test(part)
-      || /[. ]$/.test(part) || /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(part))) {
-    throw new Error("请输入仓库内的文件夹路径，例如 BookOrbit 或 阅读/BookOrbit。");
-  }
-  return normalizePath(parts.join("/"));
-}
-
-function digest(value) {
-  return createHash("sha256").update(value).digest("hex").slice(0, 16);
-}
-
-function secretKey(settings) {
-  return "bookorbit-shelf-" + digest(JSON.stringify([settings.endpoint, settings.mode, settings.accountId]));
-}
-
-function retryAfterDelay(value, date) {
-  const raw = typeof value === "string" ? value.trim() : "";
-  if (/^\d+$/.test(raw)) {
-    const milliseconds = Number(raw) * 1000;
-    if (Number.isSafeInteger(milliseconds)) return Math.max(1000, milliseconds);
-  }
-  const deadline = Date.parse(raw);
-  const serverTime = Date.parse(date);
-  return Number.isFinite(deadline)
-    ? Math.max(1000, deadline - (Number.isFinite(serverTime) ? serverTime : Date.now()))
-    : 60_000;
-}
-
-function rateLimitError(retryAt) {
-  const seconds = Math.max(1, Math.ceil((retryAt - Date.now()) / 1000));
-  return Object.assign(new Error(`BookOrbit 请求过于频繁，请在约 ${seconds} 秒后重试。`), { status: 429, retryAt });
-}
-
-function apiRequest(url, { token, body, method = body === undefined ? "GET" : "POST", accept = "application/json",
-  limit = 12 * 1024 * 1024, signal }) {
-  const transport = url.startsWith("https:") ? https : http;
-  const headers = { Accept: accept, "Accept-Encoding": "identity" };
-  if (token) headers.Authorization = "Bearer " + token;
-  const payload = body === undefined ? null : JSON.stringify(body);
-  if (payload !== null) {
-    headers["Content-Type"] = "application/json";
-    headers["Content-Length"] = Buffer.byteLength(payload);
-  }
-  // Redirects are handled as errors so credentials stay with the configured server.
-  return new Promise((resolve, reject) => {
-    const request = transport.request(url, { method, headers, signal }, response => {
-      const status = response.statusCode;
-      if (status < 200 || status >= 300) {
-        response.destroy();
-        if (status === 429) {
-          reject(rateLimitError(Date.now() + retryAfterDelay(response.headers["retry-after"], response.headers.date)));
-          return;
-        }
-        const explanations = {
-          401: "BookOrbit 认证失败。请检查 API Key，或在设置中重新登录。",
-          403: "BookOrbit 拒绝访问。请检查账号权限，以及 API Key 的书库与下载权限。",
-          404: "BookOrbit 找不到此接口或书籍。请核对服务器地址与版本，再同步书库。",
-        };
-        const message = explanations[status] || (status >= 300 && status < 400
-          ? "服务器返回了重定向。请使用 BookOrbit 的最终访问地址，并检查反向代理。"
-          : `BookOrbit 请求失败（HTTP ${status}）。`);
-        reject(Object.assign(new Error(message), { status }));
-        return;
-      }
-      const tooLarge = () => new Error(`服务器返回的数据超过 ${limit / 1024 / 1024} MiB。`);
-      if (Number(response.headers["content-length"]) > limit) {
-        reject(tooLarge());
-        response.destroy();
-        return;
-      }
-      const chunks = [];
-      let received = 0;
-      response.on("data", chunk => {
-        received += chunk.length;
-        if (received > limit) {
-          reject(tooLarge());
-          response.destroy();
-        } else {
-          chunks.push(chunk);
-        }
-      });
-      response.on("error", reject);
-      response.on("end", () => {
-        if (!response.complete) {
-          reject(new Error("服务器传输中断，请重试。"));
-          return;
-        }
-        resolve({ status, bytes: Buffer.concat(chunks, received), date: response.headers.date,
-          mime: String(response.headers["content-type"] || "").split(";")[0] });
-      });
-    });
-    request.setTimeout(35_000, () => request.destroy(new Error("连接超时，请检查这台电脑是否能访问 BookOrbit。")));
-    request.on("error", reject);
-    request.end(payload ?? undefined);
-  });
-}
-
-function parseJson(bytes) {
-  try {
-    return JSON.parse(bytes.toString("utf8"));
-  } catch {
-    throw new Error("BookOrbit 未返回 JSON。请检查服务器地址和反向代理的登录设置。");
-  }
-}
-
-function normalizeReadingProgress(row, modern) {
-  const text = modern ? row?.text : row;
-  if (!text || !Number.isFinite(row.percentage)) throw new Error("BookOrbit 返回了无法识别的阅读进度。");
-  const page = modern ? text.page : text.pageNumber;
-  return {
-    cfi: typeof text.cfi === "string" && /^epubcfi\(.+\)$/.test(text.cfi) && text.cfi.length <= 2000 ? text.cfi : null,
-    page: Number.isSafeInteger(page) && page > 0 ? page : null,
-    percentage: Math.max(0, Math.min(100, row.percentage)),
-    updatedAt: Date.parse(row.updatedAt) || 0,
-  };
-}
-
-function albumBook(row) {
-  if (!Number.isSafeInteger(row?.id) || row.id < 1) throw new Error("BookOrbit 返回了无效的书籍编号。");
-  const files = (Array.isArray(row.files) ? row.files : []).filter(file =>
-    Number.isSafeInteger(file?.id) && file.id > 0 && typeof file.format === "string");
-  const preferred = FORMATS.map(format => files.find(file => file.format.toLowerCase() === format && file.role === "primary")
-    || files.find(file => file.format.toLowerCase() === format)).find(Boolean);
-  const format = preferred?.format.toLowerCase();
-  return {
-    id: row.id,
-    title: typeof row.title === "string" && row.title.trim() ? row.title.trim() : `书籍 ${row.id}`,
-    authors: Array.isArray(row.authors) ? row.authors.filter(author => typeof author === "string") : [],
-    series: typeof row.seriesName === "string" ? row.seriesName : "",
-    libraryId: Number.isSafeInteger(row.libraryId) ? row.libraryId : null,
-    addedAt: typeof row.addedAt === "string" ? row.addedAt : "",
-    hasCover: row.hasCover === true,
-    coverVersion: String(row.coverVersion ?? row.updatedAt ?? ""),
-    format: format || files[0]?.format.toLowerCase() || "",
-    file: preferred ? { id: preferred.id, extension: format === "kepub" ? "epub" : format } : null,
-    editions: files.filter(file => FORMATS.includes(file.format.toLowerCase()))
-      .map(file => ({ id: file.id, extension: file.format.toLowerCase() === "pdf" ? "pdf" : "epub" })),
-  };
-}
-
-class BookOrbitApi {
-  constructor(endpoint, mode, secret, signal) {
-    Object.assign(this, { endpoint, mode, secret, signal });
-    this.accessToken = "";
+class CatalogStore {
+  constructor(plugin) {
+    this.adapter = plugin.app.vault.adapter;
+    this.path = normalizePath(plugin.manifest.dir + "/catalog.json");
+    const base = this.adapter.getBasePath?.();
+    this.absolutePath = base ? path.resolve(base, this.path) : null;
   }
 
-  async login(username, password) {
-    const { bytes } = await apiRequest(this.endpoint + "/auth/login", {
-      body: { username, password, clientKind: "native", deviceLabel: "Obsidian" }, signal: this.signal,
-    });
-    this.setSession(parseJson(bytes));
-  }
-
-  setSession(session) {
-    if (typeof session?.accessToken !== "string" || !session.accessToken
-        || typeof session.refreshToken !== "string" || !session.refreshToken) {
-      throw new Error("BookOrbit 未返回原生登录会话。若服务器支持 API Key，可以改用 API Key。");
-    }
-    this.accessToken = session.accessToken;
-    this.secret = session.refreshToken;
-    this.onRotate?.(this.secret);
-  }
-
-  refresh(previous = "") {
-    if (this.accessToken && this.accessToken !== previous) return this.accessToken;
-    if (!this.refreshing) {
-      this.refreshing = apiRequest(this.endpoint + "/auth/refresh", {
-        body: { refreshToken: this.secret }, signal: this.signal,
-      }).then(({ bytes }) => {
-        this.setSession(parseJson(bytes));
-        return this.accessToken;
-      }).finally(() => { this.refreshing = null; });
-    }
-    return this.refreshing;
-  }
-
-  async request(route, options = {}) {
-    const checkRateLimit = () => {
-      if (this.rateLimitUntil > Date.now()) throw rateLimitError(this.rateLimitUntil);
-    };
-    const send = async token => {
-      checkRateLimit();
-      return apiRequest(this.endpoint + route, {
-        ...options, token, signal: options.signal ? AbortSignal.any([options.signal, this.signal]) : this.signal,
-      });
-    };
-    checkRateLimit();
+  async load(fallbackSnapshot = null) {
     try {
-      if (this.mode === "key") return await send(this.secret);
-      const token = this.accessToken || await this.refresh();
+      if (await this.adapter.exists(this.path)) {
+        const parsed = JSON.parse(await this.adapter.read(this.path));
+        if (parsed && Array.isArray(parsed.books)) return parsed;
+      }
+    } catch {
+      // Fall back to legacy data.json snapshot if catalog.json is unreadable.
+    }
+    return fallbackSnapshot;
+  }
+
+  async save(snapshot) {
+    if (!snapshot) {
+      if (await this.adapter.exists(this.path)) await this.adapter.remove(this.path).catch(() => {});
+      return;
+    }
+    const payload = JSON.stringify(snapshot);
+    if (this.absolutePath) {
+      const next = this.absolutePath + ".part";
       try {
-        return await send(token);
+        await fs.writeFile(next, payload, "utf8");
+        await fs.rename(next, this.absolutePath);
       } catch (error) {
-        if (error.status !== 401) throw error;
-        return await send(await this.refresh(token));
+        await fs.rm(next, { force: true }).catch(() => {});
+        throw error;
       }
-    } catch (error) {
-      if (error.status === 429) this.rateLimitUntil = Math.max(this.rateLimitUntil || 0, error.retryAt);
-      throw error;
+    } else {
+      await this.adapter.write(this.path, payload);
     }
-  }
-
-  async json(route, body) {
-    return parseJson((await this.request(route, { body })).bytes);
-  }
-
-  async readProgress(fileId, signal) {
-    const started = Date.now();
-    if (this.progressProtocol !== "legacy") {
-      try {
-        const { bytes, date } = await this.request(`/reading-progress?fileId=${fileId}`, { signal });
-        const body = parseJson(bytes);
-        const row = Array.isArray(body?.items) && body.items.find(item => item?.fileId === fileId);
-        const progress = normalizeReadingProgress(row, true);
-        this.progressProtocol = "modern";
-        return { ...progress, clockOffset: this.progressClockOffset(date, started) };
-      } catch (error) {
-        if (this.progressProtocol === "modern" || ![404, 405].includes(error.status)) throw error;
-      }
-    }
-    const fallbackStarted = Date.now();
-    const { bytes, date } = await this.request(`/books/files/${fileId}/progress`, { signal });
-    const progress = normalizeReadingProgress(parseJson(bytes), false);
-    this.progressProtocol = "legacy";
-    return { ...progress, clockOffset: this.progressClockOffset(date, fallbackStarted) };
-  }
-
-  progressClockOffset(date, started) {
-    const serverTime = Date.parse(date);
-    if (Number.isFinite(serverTime)) this.progressClockSkew = Math.round(serverTime + 500 - (started + Date.now()) / 2);
-    return this.progressClockSkew ?? 0;
-  }
-
-  async writeProgress(fileId, format, pending, clockOffset, signal) {
-    const { position, percentage, editedAt } = pending;
-    const text = format === "pdf" ? { page: position.page } : { cfi: position };
-    if (this.progressProtocol === "legacy") {
-      const body = format === "pdf" ? { pageNumber: text.page, percentage } : { cfi: text.cfi, percentage };
-      await this.request(`/books/files/${fileId}/progress`, { body, signal });
-      return { status: "saved" };
-    }
-    const body = { writes: [{ fileId, kind: "text", percentage, text, editedAt: new Date(editedAt + clockOffset).toISOString() }] };
-    const started = Date.now();
-    const { bytes, date } = await this.request("/reading-progress", { method: "PUT", body, signal });
-    this.progressClockOffset(date, started);
-    const response = parseJson(bytes);
-    const result = Array.isArray(response?.results) && response.results.find(item => item?.fileId === fileId);
-    if (!["saved", "superseded"].includes(result?.status)) throw new Error("BookOrbit 未确认阅读进度已保存。");
-    return { status: result.status, progress: normalizeReadingProgress(result.progress, true) };
-  }
-
-  async page(page, size) {
-    const payload = await this.json("/books/query", {
-      sort: [{ field: "addedAt", dir: "desc" }], pagination: { page, size },
-    });
-    if (!Array.isArray(payload?.items) || !Number.isSafeInteger(payload.total) || payload.total < 0
-        || payload.page !== page || payload.size !== size || payload.items.length > size) {
-      throw new Error("BookOrbit 返回了无法识别的书库分页。");
-    }
-    return { items: payload.items.map(albumBook), total: payload.total };
-  }
-
-  async list(onProgress) {
-    const rows = await this.json("/libraries");
-    if (!Array.isArray(rows)) throw new Error("BookOrbit 返回了无法识别的书库列表。");
-    const libraries = rows.filter(row => Number.isSafeInteger(row?.id) && typeof row.name === "string")
-      .map(({ id, name }) => ({ id, name }));
-    const books = new Map();
-    const size = 100;
-    for (let page = 0; ; page++) {
-      const { items, total } = await this.page(page, size);
-      const previous = books.size;
-      for (const book of items) books.set(book.id, book);
-      onProgress(books.size, total);
-      if ((page + 1) * size >= total) {
-        if (books.size !== total) throw new Error("同步时服务器书目发生变化，请重试。");
-        break;
-      }
-      if (books.size !== previous + size) throw new Error("同步时服务器书目发生变化，请重试。");
-    }
-    return { libraries, books: [...books.values()], syncedAt: new Date().toISOString() };
-  }
-
-  async thumbnail(book, signal) {
-    const { bytes, mime } = await this.request(`/books/${book.id}/thumbnail`, {
-      accept: "image/jpeg,image/png,image/webp", limit: 2 * 1024 * 1024, signal,
-    });
-    if (!["image/jpeg", "image/png", "image/webp"].includes(mime)) throw new Error("封面格式无法显示。");
-    return `data:${mime};base64,${bytes.toString("base64")}`;
-  }
-
-  async download(book) {
-    return this.bookBytes(book, "download");
-  }
-
-  async readBook(book) {
-    return this.bookBytes(book, "serve");
-  }
-
-  async bookBytes(book, action) {
-    const { bytes } = await this.request(`/books/files/${book.file.id}/${action}`, {
-      accept: "application/octet-stream", limit: BOOK_LIMIT,
-    });
-    const valid = book.file.extension === "pdf" ? bytes.subarray(0, 1024).includes("%PDF-")
-      : bytes.length > 30 && bytes.readUInt32LE(0) === 0x04034b50;
-    if (!valid) throw new Error("服务器返回的内容不是有效的电子书文件。");
-    if (!bytes.byteOffset && bytes.byteLength === bytes.buffer.byteLength) return bytes.buffer;
-    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
   }
 }
 
-function bookFileName(book) {
-  const title = book.title.normalize("NFC").replace(/[<>:"/\\|?*#^%\[\]\u0000-\u001f]/g, " ")
-    .replace(/\s+/g, " ").trim().slice(0, 80).toWellFormed().replace(/[. ]+$/, "");
-  return `${book.id} - ${title || "书籍"}.${book.file.extension}`;
+class CoverCache {
+  constructor(plugin) {
+    const base = plugin.app.vault.adapter.getBasePath?.();
+    const rel = normalizePath(plugin.manifest.dir + "/covers");
+    this.dir = base ? path.resolve(base, rel) : null;
+    this.ready = false;
+  }
+
+  fileName(book, ext) {
+    const version = digest(String(book.coverVersion || "0")).slice(0, 12);
+    return `${book.id}-${version}.${ext}`;
+  }
+
+  async read(book) {
+    if (!this.dir) return null;
+    for (const [ext, mime] of [["jpg", "image/jpeg"], ["png", "image/png"], ["webp", "image/webp"]]) {
+      const filePath = path.join(this.dir, this.fileName(book, ext));
+      try {
+        const bytes = await fs.readFile(filePath);
+        return { bytes, mime };
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  async write(book, bytes, ext) {
+    if (!this.dir) return;
+    try {
+      if (!this.ready) {
+        await fs.mkdir(this.dir, { recursive: true });
+        this.ready = true;
+      }
+      const target = path.join(this.dir, this.fileName(book, ext));
+      const tmp = target + "." + randomUUID().slice(0, 8) + ".part";
+      await fs.writeFile(tmp, bytes);
+      await fs.rename(tmp, target);
+      void this.prune();
+    } catch {
+      // Disk cover caching is best-effort.
+    }
+  }
+
+  async prune() {
+    if (!this.dir || this.pruning) return;
+    this.pruning = true;
+    try {
+      const names = await fs.readdir(this.dir);
+      if (names.length <= COVER_CACHE_MAX) return;
+      const stats = await Promise.all(names.map(async name => {
+        const full = path.join(this.dir, name);
+        const stat = await fs.stat(full).catch(() => null);
+        return stat ? { full, mtime: stat.mtimeMs } : null;
+      }));
+      const valid = stats.filter(Boolean).sort((a, b) => a.mtime - b.mtime);
+      const excess = valid.length - COVER_CACHE_MAX;
+      for (let i = 0; i < excess; i++) await fs.rm(valid[i].full, { force: true }).catch(() => {});
+    } catch {
+      // Ignore cleanup failures.
+    } finally {
+      this.pruning = false;
+    }
+  }
 }
 
 class LocalBooks {
@@ -356,24 +134,36 @@ class LocalBooks {
     this.previousDirectory = normalizePath(folder + "/书籍/" + digest(endpoint + "/opds"));
   }
 
+  ownsPath(filePath) {
+    const normalized = normalizePath(filePath);
+    return normalized.startsWith(this.directory + "/") || normalized.startsWith(this.previousDirectory + "/");
+  }
+
   async files() {
     const files = new Map();
     for (const directory of [this.directory, this.previousDirectory]) {
       if (!await this.vault.adapter.exists(directory)) continue;
       const contents = await this.vault.adapter.list(directory);
-      for (const path of contents.files.sort()) {
-        const match = /^([1-9]\d*) - (.+)\.(epub|pdf)$/.exec(path.split("/").pop());
-        if (match && !files.has(Number(match[1]))) {
-          files.set(Number(match[1]), { path, title: match[2], format: match[3] });
+      for (const filePath of contents.files.sort()) {
+        const match = /^([1-9]\d*) - (.+)\.(epub|pdf)$/.exec(filePath.split("/").pop());
+        if (!match) continue;
+        const id = Number(match[1]);
+        const item = { path: filePath, title: match[2], format: match[3] };
+        const existing = files.get(id);
+        if (!existing) {
+          files.set(id, { ...item, variants: [item] });
+        } else if (!existing.variants.some(v => v.format === item.format)) {
+          existing.variants.push(item);
         }
       }
     }
     return files;
   }
 
-  async save(api, book) {
-    const bytes = await api.download(book);
+  async save(api, book, { edition = book.file, signal, onProgress } = {}) {
+    const bytes = await api.download(book, { edition, signal, onProgress });
     api.signal.throwIfAborted();
+    signal?.throwIfAborted();
     let current = "";
     for (const part of this.directory.split("/")) {
       current = current ? current + "/" + part : part;
@@ -381,16 +171,25 @@ class LocalBooks {
       if (!existing) await this.vault.createFolder(current);
       else if (!(existing instanceof TFolder)) throw new Error(`文件占用了文件夹路径 ${current}。`);
     }
-    const target = normalizePath(this.directory + "/" + bookFileName(book));
+    const target = normalizePath(this.directory + "/" + bookFileName(book, edition));
     const stagedPath = normalizePath(this.directory + "/" + randomUUID() + ".part");
     try {
       const file = await this.vault.createBinary(stagedPath, bytes);
       if (await this.vault.adapter.exists(target)) throw new Error("已有同名文件，请检查书籍文件夹。");
       await this.vault.rename(file, target);
-      return { path: target, title: book.title, format: book.file.extension };
+      return { path: target, title: book.title, format: edition.extension };
     } finally {
       const staged = this.vault.getAbstractFileByPath(stagedPath);
       if (staged instanceof TFile) await this.vault.delete(staged);
+    }
+  }
+
+  async remove(file) {
+    const existing = this.vault.getAbstractFileByPath(file.path);
+    if (existing instanceof TFile) {
+      await this.vault.trash(existing, true);
+    } else if (await this.vault.adapter.exists(file.path)) {
+      await this.vault.adapter.remove(file.path);
     }
   }
 }
@@ -408,17 +207,34 @@ class ShelfView extends ItemView {
     super(leaf);
     this.plugin = plugin;
     this.query = "";
-    this.onlyLocal = false;
-    this.library = "";
-    this.sort = "recent";
+    this.onlyLocal = Boolean(plugin.shelfPrefs?.onlyLocal);
+    this.library = plugin.shelfPrefs?.library || "";
+    this.format = plugin.shelfPrefs?.format || "";
+    this.sort = plugin.shelfPrefs?.sort || "recent";
     this.page = 0;
     this.covers = new Map();
     this.coverEpoch = -1;
+    this.composing = false;
+    this.searchTimer = null;
   }
 
   getViewType() { return VIEW; }
   getDisplayText() { return "BookOrbit 书架"; }
   getIcon() { return "library"; }
+
+  clearCoverMemory() {
+    for (const url of this.covers.values()) URL.revokeObjectURL(url);
+    this.covers.clear();
+  }
+
+  persistPrefs() {
+    this.plugin.shelfPrefs = {
+      onlyLocal: this.onlyLocal,
+      library: this.library,
+      format: this.format,
+      sort: this.sort,
+    };
+  }
 
   async onOpen() {
     this.contentEl.empty();
@@ -447,23 +263,57 @@ class ShelfView extends ItemView {
     this.search = search.createEl("input", {
       attr: { type: "search", placeholder: "搜索书名、作者或系列", "aria-label": "搜索书名、作者或系列" },
     });
+    const scheduleSearch = () => {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = setTimeout(() => {
+        this.searchTimer = null;
+        this.query = this.search.value;
+        this.resetPage();
+      }, 180);
+    };
+    this.search.addEventListener("compositionstart", () => { this.composing = true; });
+    this.search.addEventListener("compositionend", () => {
+      this.composing = false;
+      scheduleSearch();
+    });
     this.search.addEventListener("input", () => {
-      this.query = this.search.value;
-      this.resetPage();
+      if (this.composing) return;
+      scheduleSearch();
     });
     this.librarySelect = filters.createEl("select", { attr: { "aria-label": "书库筛选" } });
     this.librarySelect.addEventListener("change", () => {
       this.library = this.librarySelect.value;
+      this.persistPrefs();
+      this.resetPage();
+    });
+    this.formatSelect = filters.createEl("select", { attr: { "aria-label": "格式筛选" } });
+    this.formatSelect.createEl("option", { text: "全部格式", attr: { value: "" } });
+    this.formatSelect.createEl("option", { text: "EPUB / KEPUB", attr: { value: "epub" } });
+    this.formatSelect.createEl("option", { text: "PDF", attr: { value: "pdf" } });
+    this.formatSelect.value = this.format;
+    this.formatSelect.addEventListener("change", () => {
+      this.format = this.formatSelect.value;
+      this.persistPrefs();
       this.resetPage();
     });
     this.sortSelect = filters.createEl("select", { attr: { "aria-label": "排序方式" } });
     this.sortSelect.createEl("option", { text: "最近入库", attr: { value: "recent" } });
+    this.sortSelect.createEl("option", { text: "最近阅读", attr: { value: "lastRead" } });
     this.sortSelect.createEl("option", { text: "按书名", attr: { value: "title" } });
+    this.sortSelect.createEl("option", { text: "按作者", attr: { value: "author" } });
+    this.sortSelect.value = this.sort;
     this.sortSelect.addEventListener("change", () => {
       this.sort = this.sortSelect.value;
+      this.persistPrefs();
       this.resetPage();
     });
-    this.status = inner.createEl("p", { cls: "bor-status", attr: { role: "status" } });
+
+    const statusBar = inner.createDiv({ cls: "bor-status-bar" });
+    this.status = statusBar.createEl("p", { cls: "bor-status", attr: { role: "status" } });
+    this.cancelButton = action(statusBar, "取消", "x", () => this.plugin.cancelTask());
+    this.cancelButton.classList.add("bor-cancel-button");
+    this.cancelButton.hidden = true;
+
     this.count = inner.createEl("p", { cls: "bor-count", attr: { tabindex: "-1" } });
     this.grid = inner.createDiv({ cls: "bor-grid" });
     this.pager = inner.createDiv({ cls: "bor-pager" });
@@ -471,8 +321,9 @@ class ShelfView extends ItemView {
   }
 
   async onClose() {
+    clearTimeout(this.searchTimer);
     this.coverRequest?.abort();
-    this.covers.clear();
+    this.clearCoverMemory();
     this.root = null;
   }
 
@@ -480,6 +331,7 @@ class ShelfView extends ItemView {
     const button = parent.createEl("button", { text, attr: { type: "button", "aria-pressed": "false" } });
     button.addEventListener("click", () => {
       this.onlyLocal = local;
+      this.persistPrefs();
       this.resetPage();
     });
     return button;
@@ -488,13 +340,20 @@ class ShelfView extends ItemView {
   resetPage() { this.page = 0; this.render(); }
   focusSearch() { this.search?.focus(); }
 
+  updateStatusText(text, error = false) {
+    if (!this.status) return;
+    this.status.textContent = text;
+    this.status.hidden = !text;
+    this.status.classList.toggle("bor-error", error);
+  }
+
   render() {
     if (!this.root) return;
     this.coverRequest?.abort();
     this.coverRequest = new AbortController();
     const plugin = this.plugin;
     if (this.coverEpoch !== plugin.coverEpoch) {
-      this.covers.clear();
+      this.clearCoverMemory();
       this.coverEpoch = plugin.coverEpoch;
     }
     const snapshot = plugin.snapshot;
@@ -509,9 +368,9 @@ class ShelfView extends ItemView {
     this.meta.textContent = snapshot
       ? `${entries.length} 本书 · ${local.size} 本已下载`
       : local.size ? `${local.size} 本已下载` : "浏览书库、下载书籍并离线阅读";
-    this.status.textContent = plugin.status || (snapshot ? "上次同步 " + new Date(snapshot.syncedAt).toLocaleString() : "");
-    this.status.hidden = !this.status.textContent;
-    this.status.classList.toggle("bor-error", plugin.statusError);
+    const statusText = plugin.status || (snapshot ? "上次同步 " + new Date(snapshot.syncedAt).toLocaleString() : "");
+    this.updateStatusText(statusText, plugin.statusError);
+    this.cancelButton.hidden = !(plugin.busy && plugin.taskController);
     this.syncButton.disabled = plugin.busy || !plugin.api;
     this.bulkButton.disabled = plugin.busy || !entries.some(book => book.file && !local.has(book.id));
     this.allButton.setAttribute("aria-pressed", String(!this.onlyLocal));
@@ -528,18 +387,33 @@ class ShelfView extends ItemView {
     this.librarySelect.hidden = libraries.length < 2;
 
     const matches = [...books.values()].filter(book => {
-      if (this.onlyLocal && !local.has(book.id)) return false;
+      const localEntry = local.get(book.id);
+      if (this.onlyLocal && !localEntry) return false;
       if (this.library && String(book.libraryId) !== this.library) return false;
+      if (this.format) {
+        const hasFormat = (localEntry?.variants || []).some(v => v.format === this.format)
+          || (book.editions || []).some(e => e.extension === this.format)
+          || (book.file?.extension === this.format)
+          || (book.format === this.format)
+          || (this.format === "epub" && book.format === "kepub");
+        if (!hasFormat) return false;
+      }
       const haystack = [book.title, ...book.authors, book.series].join(" ").toLocaleLowerCase();
       return tokens.every(token => haystack.includes(token));
     });
-    if (this.sort === "title") matches.sort((a, b) => collator.compare(a.title, b.title));
+    if (this.sort === "title") {
+      matches.sort((a, b) => collator.compare(a.title, b.title));
+    } else if (this.sort === "author") {
+      matches.sort((a, b) => collator.compare(a.authors[0] || "\uffff", b.authors[0] || "\uffff") || collator.compare(a.title, b.title));
+    } else if (this.sort === "lastRead") {
+      matches.sort((a, b) => plugin.reading.lastReadAt(plugin.settings, b.id) - plugin.reading.lastReadAt(plugin.settings, a.id));
+    }
     this.grid.empty();
     this.pager.empty();
     if (!matches.length) {
       this.count.hidden = true;
       let title = "没有找到书籍";
-      let detail = "试试其他关键词，或调整书库筛选。";
+      let detail = "试试其他关键词，或调整书库/格式筛选。";
       if (!plugin.api && !books.size) {
         title = "连接你的 BookOrbit";
         detail = "在 Obsidian 的 BookOrbit Library 插件设置中保存连接，然后回来同步书库。";
@@ -585,8 +459,62 @@ class ShelfView extends ItemView {
     this.count.scrollIntoView({ block: "start" });
   }
 
+  openCardMenu(event, book, file) {
+    event.preventDefault();
+    const menu = new Menu();
+    const editions = book.editions || [];
+    const distinctFormats = [];
+    for (const ed of editions) {
+      if (!distinctFormats.some(item => item.extension === ed.extension)) distinctFormats.push(ed);
+    }
+    if (distinctFormats.length > 1) {
+      for (const ed of distinctFormats) {
+        menu.addItem(item => item
+          .setTitle(`阅读 ${ed.extension.toUpperCase()} 版本`)
+          .setIcon("book-open")
+          .onClick(() => this.plugin.openReader(book, ed.extension)));
+      }
+      menu.addSeparator();
+      for (const ed of distinctFormats) {
+        const downloaded = file?.variants?.some(v => v.format === ed.extension);
+        if (!downloaded) {
+          menu.addItem(item => item
+            .setTitle(`下载 ${ed.extension.toUpperCase()} 到本地`)
+            .setIcon("download")
+            .setDisabled(this.plugin.busy)
+            .onClick(() => this.plugin.activateBook(book, false, ed)));
+        }
+      }
+    } else if (file || book.file) {
+      menu.addItem(item => item.setTitle("阅读").setIcon("book-open").onClick(() => this.plugin.openReader(book)));
+      if (!file && book.file) {
+        menu.addItem(item => item.setTitle("下载到本地").setIcon("download")
+          .setDisabled(this.plugin.busy)
+          .onClick(() => this.plugin.activateBook(book, false)));
+      }
+    }
+    if (file) {
+      const variants = file.variants?.length ? file.variants : [file];
+      for (const variant of variants) {
+        menu.addItem(item => item
+          .setTitle(variants.length > 1 ? `删除本地 ${variant.format.toUpperCase()} 副本` : "删除本地副本")
+          .setIcon("trash-2")
+          .setDisabled(this.plugin.busy)
+          .onClick(() => this.plugin.confirmDeleteLocal(book, variant)));
+      }
+    }
+    if (this.plugin.settings.endpoint && !book.retained) {
+      const web = this.plugin.settings.endpoint.replace(/\/api\/v1$/, "");
+      menu.addSeparator();
+      menu.addItem(item => item.setTitle("在 BookOrbit 网页打开").setIcon("external-link")
+        .onClick(() => this.root.ownerDocument.defaultView.open(`${web}/book/${book.id}`, "_blank", "noopener,noreferrer")));
+    }
+    menu.showAtMouseEvent(event);
+  }
+
   card(book, file, library) {
     const card = this.grid.createEl("article", { cls: "bor-card" });
+    card.addEventListener("contextmenu", event => this.openCardMenu(event, book, file));
     const poster = card.createDiv({ cls: "bor-poster tone-" + (book.id % 5) });
     const mock = poster.createDiv({ cls: "bor-faux-cover", attr: { "aria-hidden": "true" } });
     setIcon(mock.createSpan({ cls: "bor-icon" }), "book-open");
@@ -601,8 +529,10 @@ class ShelfView extends ItemView {
     const subtitle = book.authors.join("、") || (book.retained ? "本地保留" : library || book.series);
     if (subtitle) description.createEl("p", { text: subtitle, attr: { title: subtitle } });
     const footer = card.createDiv({ cls: "bor-card-footer" });
-    const format = file?.format || book.format;
-    if (format) footer.createSpan({ text: format.toUpperCase(), cls: "bor-format" });
+    const formats = file?.variants?.length > 1
+      ? file.variants.map(v => v.format.toUpperCase()).join("/")
+      : (file?.format || book.format || "").toUpperCase();
+    if (formats) footer.createSpan({ text: formats, cls: "bor-format" });
     if (file || book.file) {
       if (!file && book.file) {
         const downloading = this.plugin.workingBook === book.id;
@@ -612,6 +542,13 @@ class ShelfView extends ItemView {
         download.setAttribute("aria-label", label);
         download.title = label;
         download.disabled = this.plugin.busy;
+      } else if (file) {
+        const remove = action(footer, "删除", "trash-2", () => this.plugin.confirmDeleteLocal(book, file));
+        remove.classList.add("bor-card-download", "bor-card-delete");
+        const label = "删除《" + book.title + "》的本地副本";
+        remove.setAttribute("aria-label", label);
+        remove.title = label;
+        remove.disabled = this.plugin.busy;
       }
       const read = action(footer, "阅读", "book-open", () => this.plugin.openReader(book));
       read.setAttribute("aria-label", "阅读《" + book.title + "》");
@@ -622,28 +559,44 @@ class ShelfView extends ItemView {
   fetchCovers(covers, signal) {
     if (!covers.length) return;
     const api = this.plugin.api;
+    const diskCache = this.plugin.coverCache;
     let cursor = 0;
     const paint = (cover, src) => {
       const image = cover.createEl("img", { cls: "bor-cover-image", attr: { alt: "", decoding: "async" } });
       image.addEventListener("error", () => image.remove(), { once: true });
       image.src = src;
     };
+    const rememberUrl = (key, bytes, mime) => {
+      const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      this.covers.set(key, url);
+      if (this.covers.size > 120) {
+        const oldestKey = this.covers.keys().next().value;
+        URL.revokeObjectURL(this.covers.get(oldestKey));
+        this.covers.delete(oldestKey);
+      }
+      return url;
+    };
     const worker = async () => {
       while (!signal.aborted && cursor < covers.length) {
         const { book, cover } = covers[cursor++];
         const key = `${book.id}:${book.coverVersion}`;
-        let image = this.covers.get(key);
-        if (!image && api && !this.plugin.statusError) {
+        let url = this.covers.get(key);
+        if (!url && diskCache) {
+          const cached = await diskCache.read(book);
+          if (signal.aborted) return;
+          if (cached) url = rememberUrl(key, cached.bytes, cached.mime);
+        }
+        if (!url && api && !(api.rateLimitUntil > Date.now())) {
           try {
-            image = await api.thumbnail(book, signal);
+            const { bytes, mime, ext } = await api.thumbnailRaw(book, signal);
             if (signal.aborted) return;
-            this.covers.set(key, image);
-            if (this.covers.size > 72) this.covers.delete(this.covers.keys().next().value);
+            url = rememberUrl(key, bytes, mime);
+            void diskCache?.write(book, bytes, ext);
           } catch {
             continue;
           }
         }
-        if (image && !signal.aborted) paint(cover, image);
+        if (url && !signal.aborted) paint(cover, url);
       }
     };
     for (let i = 0; i < Math.min(4, covers.length); i++) void worker();
@@ -658,6 +611,20 @@ class ConfirmDownload extends Modal {
     new Setting(this.contentEl)
       .addButton(button => button.setButtonText("取消").onClick(() => this.close()))
       .addButton(button => button.setButtonText("开始下载").setCta().onClick(() => {
+        this.close();
+        return proceed();
+      }));
+  }
+}
+
+class ConfirmDeleteLocal extends Modal {
+  constructor(app, book, file, proceed) {
+    super(app);
+    this.setTitle("删除本地副本");
+    this.setContent(`将《${book.title}》（${file.format.toUpperCase()}）移至系统回收站？云端书籍和本地标注记录不受影响。`);
+    new Setting(this.contentEl)
+      .addButton(button => button.setButtonText("取消").onClick(() => this.close()))
+      .addButton(button => button.setButtonText("删除本地副本").setWarning().onClick(() => {
         this.close();
         return proceed();
       }));
@@ -705,6 +672,10 @@ class LibrarySettings extends PluginSettingTab {
     updateInputs();
     new Setting(this.containerEl).setName("下载文件夹")
       .addText(input => input.setValue(draft.folder).onChange(value => { draft.folder = value; }));
+    new Setting(this.containerEl).setName("允许自签名 HTTPS 证书")
+      .setDesc("仅当你的自建 BookOrbit 使用内网/自签名证书时开启。")
+      .addToggle(toggle => toggle.setValue(Boolean(draft.allowInsecureTls))
+        .onChange(value => { draft.allowInsecureTls = value; }));
     new Setting(this.containerEl).setName("连接")
       .addButton(button => button.setButtonText("保存并测试").setCta().onClick(async () => {
         const saved = await plugin.run(() => plugin.configure({ ...draft }), false);
@@ -715,6 +686,23 @@ class LibrarySettings extends PluginSettingTab {
           new Notice("BookOrbit 连接成功，设置已保存。");
         }
       }));
+
+    new Setting(this.containerEl).setName("阅读与标注").setHeading();
+    new Setting(this.containerEl).setName("新建标注后自动上传")
+      .setDesc("开启后，在阅读器保存新标注时会自动尝试同步到 BookOrbit（需要可写 API Key 或账号登录）。")
+      .addToggle(toggle => toggle.setValue(Boolean(plugin.settings.autoUploadMarks))
+        .onChange(async value => {
+          plugin.settings.autoUploadMarks = value;
+          await plugin.saveSettingsOnly();
+        }));
+    new Setting(this.containerEl).setName("PDF 暗色模式适配")
+      .setDesc("在 Obsidian 暗色主题下反转 PDF 页面颜色，减少强光刺眼。")
+      .addToggle(toggle => toggle.setValue(Boolean(plugin.settings.pdfDarkMode))
+        .onChange(async value => {
+          plugin.settings.pdfDarkMode = value;
+          await plugin.saveSettingsOnly();
+          plugin.updateReaderThemes();
+        }));
   }
 }
 
@@ -728,25 +716,57 @@ module.exports = class BookOrbitLibrary extends Plugin {
       try { this.settings.endpoint = endpointFrom(this.settings.endpoint); }
       catch { this.settings.endpoint = ""; }
     }
-    this.snapshot = data.snapshot || null;
+    this.catalogStore = new CatalogStore(this);
+    this.coverCache = new CoverCache(this);
+    this.snapshot = await this.catalogStore.load(data.snapshot || null);
+    if (data.snapshot && this.snapshot === data.snapshot) {
+      // Seamlessly migrate legacy snapshot out of data.json into catalog.json.
+      void this.catalogStore.save(this.snapshot)
+        .then(() => this.saveData({ settings: this.settings }))
+        .catch(() => {});
+    }
     this.local = new Map();
     this.coverEpoch = 0;
+    this.shelfPrefs = { onlyLocal: false, library: "", format: "", sort: "recent" };
     this.api = this.savedApi();
     this.reading = new ReadingStore(this);
     try { await this.reading.load(); }
     catch (error) { this.readingError = "阅读记录无法读取。 " + error.message; }
+
+    this.localReady = this.refreshLocal().catch(error => {
+      this.setStatus(error.message, true);
+    });
+    await this.localReady;
+
     this.registerView(VIEW, leaf => new ShelfView(leaf, this));
     this.registerView(READER, leaf => new ReaderView(leaf, this));
     this.registerView(READER_PANEL, leaf => new ReadingPanel(leaf, this));
+
     const workspace = this.app.workspace;
     this.registerEvent(workspace.on("active-leaf-change", leaf => {
       if (leaf?.view instanceof ReaderView) this.setPanelReader(leaf.view);
     }));
-    this.registerEvent(workspace.on("css-change", () => {
-      for (const leaf of workspace.getLeavesOfType(READER)) {
-        if (leaf.view instanceof ReaderView) leaf.view.updateTheme();
+    this.registerEvent(workspace.on("css-change", () => this.updateReaderThemes()));
+
+    const maybeRefreshLocal = filePath => {
+      if (!this.settings.endpoint) return;
+      try {
+        if (!this.storage().ownsPath(filePath)) return;
+      } catch {
+        return;
       }
+      clearTimeout(this.localRefreshTimer);
+      this.localRefreshTimer = setTimeout(() => {
+        this.localRefreshTimer = null;
+        void this.refreshLocal().catch(() => {});
+      }, 250);
+    };
+    this.registerEvent(this.app.vault.on("delete", file => maybeRefreshLocal(file.path)));
+    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+      maybeRefreshLocal(file.path);
+      maybeRefreshLocal(oldPath);
     }));
+
     this.addSettingTab(new LibrarySettings(this.app, this));
     this.addRibbonIcon("library", "打开 BookOrbit 书架", () => this.runOpen());
     this.addCommand({ id: "open-shelf", name: "打开书架", callback: () => this.runOpen() });
@@ -759,25 +779,42 @@ module.exports = class BookOrbitLibrary extends Plugin {
       if (!checking) void this.openReadingPanel(reader);
       return true;
     } });
+    this.addCommand({ id: "reading-search", name: "阅读器：书内搜索", checkCallback: checking => {
+      const reader = workspace.getActiveViewOfType(ReaderView) ?? this.panelReader;
+      if (!reader || reader.closed || !reader.engine) return false;
+      if (!checking) void this.openReadingPanel(reader, "search");
+      return true;
+    } });
     this.addCommand({ id: "reading-highlight", name: "阅读器：为选中文字添加标注", checkCallback: checking => {
       const reader = workspace.getActiveViewOfType(ReaderView);
       if (!reader?.selected || reader.closed) return false;
       if (!checking) reader.editSelection();
       return true;
     } });
-    try { await this.refreshLocal(); }
-    catch (error) { this.setStatus(error.message, true); }
   }
 
   onunload() {
+    clearTimeout(this.localRefreshTimer);
+    this.taskController?.abort();
     this.controller.abort();
     this.app.workspace.detachLeavesOfType(READER_PANEL);
     this.app.workspace.detachLeavesOfType(READER);
     this.app.workspace.detachLeavesOfType(VIEW);
+    disposeEngines();
+  }
+
+  updateReaderThemes() {
+    for (const leaf of this.app.workspace.getLeavesOfType(READER)) {
+      if (leaf.view instanceof ReaderView) leaf.view.updateTheme();
+    }
+  }
+
+  saveSettingsOnly() {
+    return this.saveData({ settings: this.settings });
   }
 
   storage(settings = this.settings) {
-    return new LocalBooks(this.app.vault, folderFrom(settings.folder), settings.endpoint);
+    return new LocalBooks(this.app.vault, folderFrom(settings.folder, normalizePath), settings.endpoint);
   }
 
   savedApi() {
@@ -785,7 +822,13 @@ module.exports = class BookOrbitLibrary extends Plugin {
     const key = secretKey(this.settings);
     const secret = this.app.secretStorage.getSecret(key);
     if (!secret) return null;
-    const client = new BookOrbitApi(this.settings.endpoint, this.settings.mode, secret, this.controller.signal);
+    const client = new BookOrbitApi(
+      this.settings.endpoint,
+      this.settings.mode,
+      secret,
+      this.controller.signal,
+      { allowInsecureTls: this.settings.allowInsecureTls },
+    );
     client.onRotate = value => {
       if (this.api === client) this.app.secretStorage.setSecret(key, value);
     };
@@ -794,15 +837,17 @@ module.exports = class BookOrbitLibrary extends Plugin {
 
   async configure(draft) {
     const endpoint = endpointFrom(draft.endpoint);
-    const folder = folderFrom(draft.folder);
+    const folder = folderFrom(draft.folder, normalizePath);
     const mode = draft.mode;
     const username = draft.username.trim();
+    const allowInsecureTls = Boolean(draft.allowInsecureTls);
     const existing = this.settings.endpoint === endpoint && this.settings.mode === mode
+      && Boolean(this.settings.allowInsecureTls) === allowInsecureTls
       && (mode !== "password" || this.settings.username === username) ? this.api : null;
     const supplied = mode === "key" ? draft.key.trim() : draft.password;
     let client = existing;
     if (supplied) {
-      client = new BookOrbitApi(endpoint, mode, mode === "key" ? supplied : "", this.controller.signal);
+      client = new BookOrbitApi(endpoint, mode, mode === "key" ? supplied : "", this.controller.signal, { allowInsecureTls });
       if (mode === "password") {
         if (!username) throw new Error("请输入 BookOrbit 用户名。");
         await client.login(username, supplied);
@@ -813,11 +858,20 @@ module.exports = class BookOrbitLibrary extends Plugin {
     if (!Number.isSafeInteger(me?.id) || me.id < 1) throw new Error("BookOrbit 未返回有效的账号信息。");
     await client.page(0, 1);
     this.controller.signal.throwIfAborted();
-    const settings = { endpoint, mode, username: typeof me.username === "string" ? me.username : username, accountId: me.id, folder };
+    const settings = {
+      ...this.settings,
+      endpoint,
+      mode,
+      username: typeof me.username === "string" ? me.username : username,
+      accountId: me.id,
+      folder,
+      allowInsecureTls,
+    };
     const key = secretKey(settings);
     const snapshot = existing === client && me.id === this.settings.accountId ? this.snapshot : null;
     const local = await this.storage(settings).files();
-    await this.saveData({ settings, snapshot });
+    await this.saveData({ settings });
+    await this.catalogStore.save(snapshot);
     this.api = client;
     this.app.secretStorage.setSecret(key, client.secret);
     client.onRotate = value => {
@@ -843,6 +897,12 @@ module.exports = class BookOrbitLibrary extends Plugin {
     this.render();
   }
 
+  setProgressText(text) {
+    this.status = text;
+    this.statusError = false;
+    for (const view of this.views()) view.updateStatusText(text, false);
+  }
+
   async refreshLocal() {
     this.local = this.settings.endpoint ? await this.storage().files() : new Map();
     this.render();
@@ -864,21 +924,36 @@ module.exports = class BookOrbitLibrary extends Plugin {
     }
   }
 
+  cancelTask() {
+    if (!this.taskController || this.taskController.signal.aborted) return;
+    this.setProgressText("正在取消…");
+    this.taskController.abort(new Error("操作已取消。"));
+  }
+
   async run(task, showOnShelf = true) {
     if (this.controller.signal.aborted) return;
     if (this.busy) { new Notice("BookOrbit 正在处理另一个操作。"); return; }
     this.busy = true;
+    this.taskController = new AbortController();
+    const signal = AbortSignal.any([this.controller.signal, this.taskController.signal]);
     this.render();
     try {
-      return await task();
+      return await task(signal);
     } catch (error) {
       if (!this.controller.signal.aborted) {
-        if (showOnShelf) this.setStatus(error.message, true);
-        new Notice(error.message, 8500);
+        const cancelled = this.taskController?.signal.aborted;
+        if (cancelled) {
+          if (showOnShelf) this.setStatus("操作已取消。");
+          new Notice("操作已取消。");
+        } else {
+          if (showOnShelf) this.setStatus(error.message, true);
+          new Notice(error.message, 8500);
+        }
       }
     } finally {
       this.busy = false;
       this.workingBook = null;
+      this.taskController = null;
       this.render();
     }
   }
@@ -889,15 +964,15 @@ module.exports = class BookOrbitLibrary extends Plugin {
   }
 
   sync() {
-    return this.run(async () => {
+    return this.run(async signal => {
       const api = this.connected();
       this.setStatus("正在同步书库…");
       const snapshot = await api.list((count, total) => {
-        this.status = `正在同步书目 ${count} / ${total}`;
-        for (const view of this.views()) if (view.status) view.status.textContent = this.status;
-      });
-      this.controller.signal.throwIfAborted();
-      await this.saveData({ settings: this.settings, snapshot });
+        this.setProgressText(`正在同步书目 ${count} / ${total}`);
+      }, signal);
+      signal.throwIfAborted();
+      await this.catalogStore.save(snapshot);
+      await this.saveSettingsOnly();
       this.snapshot = snapshot;
       await this.refreshLocal();
       this.setStatus("");
@@ -905,15 +980,24 @@ module.exports = class BookOrbitLibrary extends Plugin {
     });
   }
 
-  async openReader(book) {
+  async openReader(book, preferredFormat = null) {
     if (this.controller.signal.aborted) return;
     try {
       const workspace = this.app.workspace;
       await this.refreshLocal();
       const existing = workspace.getLeavesOfType(READER).find(leaf =>
-        leaf.view instanceof ReaderView && leaf.view.getState().id === book.id && leaf.view.settings === this.settings);
+        leaf.view instanceof ReaderView
+        && leaf.view.getState().id === book.id
+        && (!preferredFormat || leaf.view.format === preferredFormat)
+        && leaf.view.settings === this.settings);
       const leaf = existing || workspace.getLeaf("tab");
-      if (!existing) await leaf.setViewState({ type: READER, active: true, state: { id: book.id } });
+      if (!existing) {
+        await leaf.setViewState({
+          type: READER,
+          active: true,
+          state: { id: book.id, ...(preferredFormat ? { format: preferredFormat } : {}) },
+        });
+      }
       await workspace.revealLeaf(leaf);
       if (leaf.view instanceof ReaderView) this.setPanelReader(leaf.view);
     } catch (error) {
@@ -949,7 +1033,10 @@ module.exports = class BookOrbitLibrary extends Plugin {
       if (side) reader.side = side;
       this.setPanelReader(reader);
       const leaf = await this.app.workspace.ensureSideLeaf(READER_PANEL, "right", { active: false, reveal: true });
-      if (leaf.view instanceof ReadingPanel) leaf.view.render(this.panelReader);
+      if (leaf.view instanceof ReadingPanel) {
+        leaf.view.render(this.panelReader, true);
+        if (side === "search") leaf.view.focusSearch();
+      }
     } catch (error) {
       if (!this.controller.signal.aborted) new Notice(error.message, 8500);
     }
@@ -962,22 +1049,47 @@ module.exports = class BookOrbitLibrary extends Plugin {
     this.setPanelReader(available ?? null);
   }
 
-  async activateBook(book, open = true) {
-    const saved = this.local.get(book.id);
-    if (saved) {
-      if (open) await this.openReader(book);
+  async activateBook(book, open = true, edition = book.file) {
+    const existingLocal = this.local.get(book.id);
+    const matchingVariant = edition
+      ? existingLocal?.variants?.find(v => v.format === edition.extension)
+      : existingLocal;
+    if (matchingVariant) {
+      if (open) await this.openReader(book, matchingVariant.format);
       return;
     }
-    return this.run(async () => {
+    return this.run(async signal => {
       const api = this.connected();
-      if (!book.file) throw new Error("这本书没有可下载的 EPUB 或 PDF。");
+      if (!edition) throw new Error("这本书没有可下载的 EPUB 或 PDF。");
       this.workingBook = book.id;
       this.setStatus("正在下载《" + book.title + "》…");
-      const file = await this.storage().save(api, book);
-      this.local.set(book.id, file);
+      let lastReport = 0;
+      const saved = await this.storage().save(api, book, {
+        edition,
+        signal,
+        onProgress: (received, total) => {
+          const now = Date.now();
+          if (now - lastReport < 120) return;
+          lastReport = now;
+          const pct = total ? ` ${Math.min(100, Math.round(received / total * 100))}%` : "";
+          const detail = total ? ` (${formatBytes(received)} / ${formatBytes(total)})` : ` (${formatBytes(received)})`;
+          this.setProgressText(`正在下载《${book.title}》${pct}${detail}`);
+        },
+      });
+      await this.refreshLocal();
       this.setStatus("已下载《" + book.title + "》");
-      if (open) await this.openReader(book);
+      if (open) await this.openReader(book, saved.format);
     });
+  }
+
+  confirmDeleteLocal(book, file) {
+    if (this.busy) { new Notice("BookOrbit 正在处理另一个操作。"); return; }
+    new ConfirmDeleteLocal(this.app, book, file, () => this.run(async () => {
+      await this.storage().remove(file);
+      await this.refreshLocal();
+      this.setStatus(`已删除《${book.title}》的本地副本。`);
+      new Notice(`已将《${book.title}》的本地副本移至回收站。`);
+    })).open();
   }
 
   confirmBulk() {
@@ -986,29 +1098,34 @@ module.exports = class BookOrbitLibrary extends Plugin {
     const pending = snapshot?.books.filter(book => book.file && !this.local.has(book.id)) || [];
     if (!pending.length) { new Notice("当前书架没有待下载的 EPUB 或 PDF。"); return; }
     const settings = this.settings;
-    new ConfirmDownload(this.app, pending.length, () => this.run(async () => {
+    new ConfirmDownload(this.app, pending.length, () => this.run(async signal => {
       if (settings !== this.settings || snapshot !== this.snapshot) throw new Error("书架已更新，请重新选择批量下载。");
       const api = this.connected();
       const storage = this.storage();
       const failures = [];
       let count = 0;
+      let cancelled = false;
       for (const [index, book] of pending.entries()) {
-        this.controller.signal.throwIfAborted();
+        if (signal.aborted) { cancelled = true; break; }
         if (this.local.has(book.id)) continue;
         this.workingBook = book.id;
-        this.setStatus(`正在下载 ${index + 1} / ${pending.length} · ${book.title}`);
+        this.setProgressText(`正在下载 ${index + 1} / ${pending.length} · ${book.title}`);
         try {
-          this.local.set(book.id, await storage.save(api, book));
+          const saved = await storage.save(api, book, { signal });
+          this.local.set(book.id, { ...saved, variants: [saved] });
           count++;
         } catch (error) {
+          if (signal.aborted) { cancelled = true; break; }
           failures.push(`《${book.title}》 ${error.message}`);
-          if (error.status === 401 || error.status === 403) break;
+          if (error.status === 401 || error.status === 403 || error.status === 429) break;
         }
       }
-      const message = `已下载 ${count} 本` + (failures.length ? `。失败 ${failures.length} 本。 ${failures[0]}` : "。");
-      this.setStatus(message, failures.length > 0);
+      await this.refreshLocal();
+      const message = cancelled
+        ? `已取消批量下载，已完成 ${count} 本。`
+        : `已下载 ${count} 本` + (failures.length ? `。失败 ${failures.length} 本。 ${failures[0]}` : "。");
+      this.setStatus(message, !cancelled && failures.length > 0);
       new Notice(message, failures.length ? 10000 : 4500);
     })).open();
   }
-
 };

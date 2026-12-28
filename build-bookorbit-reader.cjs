@@ -1,19 +1,37 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
+const zlib = require("node:zlib");
+const { promisify } = require("node:util");
 const esbuild = require("esbuild");
+
+const gzip = promisify(zlib.gzip);
 const source = path.join(__dirname, "bookorbit-reading");
 const modules = path.join(__dirname, "node_modules");
 const pdf = path.join(modules, "pdfjs-dist");
 const foliate = path.join(__dirname, "vendor", "foliate");
 
-async function encodePdfAssets(folder, pattern) {
+async function packBinaryAssets(folder, pattern) {
   const directory = path.join(pdf, folder);
   const files = (await fs.readdir(directory)).filter(name => pattern.test(name)).sort();
   if (!files.length) throw new Error("Missing PDF assets in " + folder);
-  const entries = await Promise.all(files.map(async name => [
-    name, (await fs.readFile(path.join(directory, name))).toString("base64"),
-  ]));
-  return Object.fromEntries(entries);
+  const parts = [];
+  for (const name of files) {
+    const nameBytes = Buffer.from(name, "utf8");
+    const dataBytes = await fs.readFile(path.join(directory, name));
+    const header = Buffer.alloc(6);
+    header.writeUInt16BE(nameBytes.length, 0);
+    header.writeUInt32BE(dataBytes.length, 2);
+    parts.push(header, nameBytes, dataBytes);
+  }
+  const compressed = await gzip(Buffer.concat(parts), { level: 9 });
+  return compressed.toString("base64");
+}
+
+async function packPdfWorker() {
+  const workerPath = path.join(pdf, "build", "pdf.worker.min.mjs");
+  const raw = await fs.readFile(workerPath);
+  const compressed = await gzip(raw, { level: 9 });
+  return compressed.toString("base64");
 }
 
 const pdfAssets = {
@@ -24,12 +42,17 @@ const pdfAssets = {
       namespace: "bookorbit-pdf-assets",
     }));
     build.onLoad({ filter: /.*/, namespace: "bookorbit-pdf-assets" }, async () => {
-      const [cMaps, standardFonts] = await Promise.all([
-        encodePdfAssets("cmaps", /\.bcmap$/),
-        encodePdfAssets("standard_fonts", /\.(?:pfb|ttf)$/),
+      const [cMapsGzip, standardFontsGzip, pdfWorkerGzip] = await Promise.all([
+        packBinaryAssets("cmaps", /\.bcmap$/),
+        packBinaryAssets("standard_fonts", /\.(?:pfb|ttf)$/),
+        packPdfWorker(),
       ]);
       return {
-        contents: `export const cMaps = ${JSON.stringify(cMaps)};\nexport const standardFonts = ${JSON.stringify(standardFonts)};`,
+        contents: [
+          `export const cMapsGzip = ${JSON.stringify(cMapsGzip)};`,
+          `export const standardFontsGzip = ${JSON.stringify(standardFontsGzip)};`,
+          `export const pdfWorkerGzip = ${JSON.stringify(pdfWorkerGzip)};`,
+        ].join("\n"),
         loader: "js",
       };
     });
@@ -68,14 +91,6 @@ const enginePatches = {
         .replace(/customElements.define\(('bor-epub-[^']+'),/, "if (!customElements.get($1)) customElements.define($1,");
       return { contents, loader: "js" };
     });
-    build.onLoad({ filter: /[\\/]pdfjs-dist[\\/]build[\\/]pdf\.mjs$/ }, async ({ path: filename }) => {
-      let contents = await fs.readFile(filename, "utf8");
-      const lookup = "return globalThis.pdfjsWorker?.WorkerMessageHandler || null;";
-      if (!contents.includes(lookup)) throw new Error("PDF.js worker initialization changed");
-      contents = "import { WorkerMessageHandler as localPdfWorker } from './pdf.worker.min.mjs';\n"
-        + contents.replace(lookup, "return localPdfWorker;");
-      return { contents, loader: "js" };
-    });
   },
 };
 
@@ -99,9 +114,10 @@ async function main() {
     outfile: path.join(__dirname, "main.js"),
     format: "cjs",
     bundle: true,
+    minify: true,
     platform: "browser",
     target: "chrome139",
-    external: ["obsidian", "http", "https", "crypto", "fs", "path"],
+    external: ["obsidian", "http", "https", "zlib", "crypto", "fs", "path"],
     banner: { js: notices.join("\n") },
     legalComments: "inline",
     plugins: [enginePatches, pdfAssets],

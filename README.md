@@ -25,7 +25,15 @@ npm ci
 npm run build
 ```
 
-构建后的 `main.js` 和 `styles.css` 位于仓库根目录，可与 `manifest.json` 一起安装。GitHub Actions 会保存这三个文件和手动安装 ZIP，并在发布版本标签时将它们附到 Release。
+构建后的 `main.js` 和 `styles.css` 位于仓库根目录，可与 `manifest.json` 一起安装。
+
+## 自动发布
+
+GitHub Actions 工作流（`.github/workflows/release.yml`）支持三种发布方式，自动附带 `main.js`、`manifest.json`、`styles.css`、手动安装 ZIP 及 `SHA256SUMS.txt`：
+
+1. **推送到 `main` 自动发布**：本地运行 `npm run version:bump -- patch|minor|major`（同步更新 `manifest.json` 与 `versions.json`）并合并/推送到 `main`，工作流检测到新版本尚无 tag 时会自动完成构建、测试、打 tag 并发布 GitHub Release。
+2. **Actions 一键发版**：在 GitHub Actions 页面手动运行 **CI and Auto Release**，选择 `patch` / `minor` / `major` 自动递增版本并提交、打 tag、发布 Release（支持勾选 Pre-release）。
+3. **打 tag 发布**：手动推送与 `manifest.json` 一致的语义化版本号 tag（如 `1.1.0`）。
 
 ## 许可证
 

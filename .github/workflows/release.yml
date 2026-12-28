@@ -1,4 +1,4 @@
-name: Package and release
+name: CI and Auto Release
 
 on:
   push:
@@ -8,113 +8,187 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      tag:
-        description: Version to release (for example, 1.0.1)
-        required: true
-        type: string
+      bump:
+        description: 自动递增版本（选 none 则按当前 manifest.json 发布）
+        type: choice
+        default: none
+        options:
+          - none
+          - patch
+          - minor
+          - major
+      prerelease:
+        description: 标记为 Pre-release（预发布）
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  package:
+  bump:
+    if: github.event_name == 'workflow_dispatch' && inputs.bump != 'none'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    permissions:
+      contents: write
     outputs:
-      version: ${{ steps.bundle.outputs.version }}
-      archive: ${{ steps.bundle.outputs.archive }}
-      commit: ${{ steps.bundle.outputs.commit }}
-      create_tag: ${{ steps.source.outputs.create_tag }}
-      publish: ${{ steps.source.outputs.publish }}
+      version: ${{ steps.bump.outputs.version }}
+      commit: ${{ steps.bump.outputs.commit }}
     steps:
-      - name: Select source
-        id: source
-        env:
-          REQUESTED_TAG: ${{ inputs.tag }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          PUSH_REF: ${{ github.sha }}
-          EVENT_NAME: ${{ github.event_name }}
+      - name: Guard target branch
         run: |
-          tag="$REQUESTED_TAG"
-          if [[ "$REF_TYPE" == tag ]]; then tag="$REF_NAME"; fi
-          if [[ -n "$tag" && ! "$tag" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo 'A release tag must be a Semantic Version in x.y.z format.' >&2
+          if [[ "${{ github.ref }}" != "refs/heads/main" ]]; then
+            echo "Automatic version bump must run on the main branch (got ${{ github.ref }})." >&2
             exit 1
-          fi
-          if [[ -n "$tag" ]]; then
-            ref="$PUSH_REF"
-            create_tag=false
-            if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
-              remote_tag=$(git ls-remote --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/$tag")
-              if [[ -n "$remote_tag" ]]; then ref="refs/tags/$tag"; else create_tag=true; fi
-            fi
-            printf 'ref=%s\ntag=%s\ncreate_tag=%s\npublish=true\n' "$ref" "$tag" "$create_tag" >> "$GITHUB_OUTPUT"
-          else
-            printf 'ref=%s\npublish=false\n' "$PUSH_REF" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ steps.source.outputs.ref }}
-          submodules: recursive
+          ref: main
+          fetch-depth: 1
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+
+      - name: Bump manifest.json and versions.json
+        id: bump
+        env:
+          BUMP_TYPE: ${{ inputs.bump }}
+        run: |
+          version=$(node scripts/bump-version.cjs "$BUMP_TYPE")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifest.json versions.json
+          git commit -m "chore(release): bump version to $version"
+          git push origin HEAD:main
+          commit=$(git rev-parse HEAD)
+          printf 'version=%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: [bump]
+    if: always() && (needs.bump.result == 'success' || needs.bump.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.bundle.outputs.version }}
+      min_app_version: ${{ steps.bundle.outputs.min_app_version }}
+      archive: ${{ steps.bundle.outputs.archive }}
+      commit: ${{ steps.bundle.outputs.commit }}
+      create_tag: ${{ steps.decide.outputs.create_tag }}
+      publish: ${{ steps.decide.outputs.publish }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.bump.outputs.commit || github.sha }}
           persist-credentials: false
+
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            reader-deps/package-lock.json
+          cache-dependency-path: package-lock.json
 
-      - name: Verify version, build and package
+      - name: Verify version, build, test and package
         id: bundle
-        env:
-          EXPECTED_TAG: ${{ steps.source.outputs.tag }}
         run: |
-          manifest=manifest.json
-          if [[ ! -f "$manifest" ]]; then manifest=bookorbit-reading/manifest.json; fi
-          version=$(node -p 'require("./" + process.argv[1]).version' "$manifest")
+          version=$(node -p 'require("./manifest.json").version')
+          min_app_version=$(node -p 'require("./manifest.json").minAppVersion')
           if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo 'The plugin manifest must contain a Semantic Version in x.y.z format.' >&2
+            echo 'manifest.json version must be a Semantic Version in x.y.z format.' >&2
             exit 1
           fi
-          if [[ -n "$EXPECTED_TAG" && "$EXPECTED_TAG" != "$version" ]]; then
-            printf 'Release tag %s points to plugin version %s.\n' "$EXPECTED_TAG" "$version" >&2
+          if [[ "${{ github.ref_type }}" == tag && "${{ github.ref_name }}" != "$version" ]]; then
+            printf 'Release tag %s does not match manifest.json version %s.\n' "${{ github.ref_name }}" "$version" >&2
             exit 1
           fi
-          marketplace=false
-          if [[ "$manifest" == manifest.json ]]; then
-            npm ci
-            npm run build
-            plugin="release-$version/bookorbit-library"
-            mkdir -p "$plugin"
-            cp main.js manifest.json styles.css LICENSE "$plugin/"
-            cp bookorbit-reading/README.md "$plugin/README.md"
-            marketplace=true
-          else
-            npm ci --prefix reader-deps
-            node build-bookorbit-reader.cjs
+          if [[ -f versions.json ]]; then
+            node -e '
+              const m = require("./manifest.json");
+              const v = require("./versions.json");
+              if (v[m.version] !== m.minAppVersion) {
+                console.error(`versions.json is out of sync for ${m.version}: expected ${m.minAppVersion}, got ${v[m.version]}. Run: npm run version:bump -- sync`);
+                process.exit(1);
+              }
+            '
           fi
+          npm ci
+          npm run build
+          npm test
+          test -s main.js
+          test -s styles.css
+          test -s manifest.json
+          plugin="release-$version/bookorbit-library"
+          mkdir -p "$plugin"
+          cp main.js manifest.json styles.css LICENSE "$plugin/"
+          cp bookorbit-reading/README.md "$plugin/README.md"
           archive="bookorbit-library-$version.zip"
           (cd "release-$version" && zip -q -r "$GITHUB_WORKSPACE/$archive" bookorbit-library)
           unzip -tq "$archive"
+          sha256sum main.js manifest.json styles.css "$archive" > SHA256SUMS.txt
           commit=$(git rev-parse HEAD)
-          printf 'version=%s\narchive=%s\ncommit=%s\nmarketplace=%s\n' "$version" "$archive" "$commit" "$marketplace" >> "$GITHUB_OUTPUT"
+          {
+            printf 'version=%s\n' "$version"
+            printf 'min_app_version=%s\n' "$min_app_version"
+            printf 'archive=%s\n' "$archive"
+            printf 'commit=%s\n' "$commit"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether to publish release
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.bundle.outputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF: ${{ github.ref }}
+        run: |
+          publish=false
+          create_tag=false
+          tag_exists=false
+          if gh api "repos/$GH_REPO/git/ref/tags/$VERSION" >/dev/null 2>&1; then
+            tag_exists=true
+          fi
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            publish=false
+          elif [[ "$REF_TYPE" == tag ]]; then
+            publish=true
+            create_tag=false
+          elif [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            publish=true
+            if [[ "$tag_exists" == false ]]; then create_tag=true; fi
+          elif [[ "$EVENT_NAME" == push && "$REF" == "refs/heads/main" ]]; then
+            if [[ "$tag_exists" == false ]]; then
+              echo "Version $VERSION has no tag yet — enabling automatic release."
+              publish=true
+              create_tag=true
+            else
+              echo "Version $VERSION is already tagged — skipping release (CI build & test only)."
+            fi
+          fi
+          printf 'publish=%s\ncreate_tag=%s\n' "$publish" "$create_tag" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: bookorbit-library-${{ steps.bundle.outputs.version }}
           path: |
             ${{ steps.bundle.outputs.archive }}
-            ${{ steps.bundle.outputs.marketplace == 'true' && 'main.js' || '' }}
-            ${{ steps.bundle.outputs.marketplace == 'true' && 'manifest.json' || '' }}
-            ${{ steps.bundle.outputs.marketplace == 'true' && 'styles.css' || '' }}
+            main.js
+            manifest.json
+            styles.css
+            SHA256SUMS.txt
           if-no-files-found: error
+          retention-days: 14
           compression-level: 0
 
   publish:
-    needs: package
+    needs: [package]
     if: needs.package.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -122,22 +196,34 @@ jobs:
       contents: write
     concurrency:
       group: release-${{ needs.package.outputs.version }}
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: bookorbit-library-${{ needs.package.outputs.version }}
 
-      - name: Publish GitHub release
+      - name: Publish GitHub Release
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.package.outputs.version }}
+          MIN_APP_VERSION: ${{ needs.package.outputs.min_app_version }}
           ARCHIVE: ${{ needs.package.outputs.archive }}
           SOURCE_COMMIT: ${{ needs.package.outputs.commit }}
           CREATE_TAG: ${{ needs.package.outputs.create_tag }}
+          PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease == true }}
         run: |
-          remote_tags=$(git ls-remote --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/$VERSION" "refs/tags/$VERSION^{}")
-          remote_commit=$(awk 'NR == 1 || $2 ~ /\^\{\}$/ { commit = $1 } END { print commit }' <<< "$remote_tags")
+          remote_commit=""
+          if tag_ref=$(gh api "repos/$GH_REPO/git/ref/tags/$VERSION" 2>/dev/null); then
+            obj_type=$(jq -r '.object.type' <<< "$tag_ref")
+            obj_sha=$(jq -r '.object.sha' <<< "$tag_ref")
+            if [[ "$obj_type" == tag ]]; then
+              remote_commit=$(gh api "repos/$GH_REPO/git/tags/$obj_sha" --jq '.object.sha')
+            else
+              remote_commit="$obj_sha"
+            fi
+          fi
           tag_args=(--verify-tag)
           if [[ -z "$remote_commit" && "$CREATE_TAG" == true ]]; then
             tag_args=(--target "$SOURCE_COMMIT")
@@ -145,9 +231,9 @@ jobs:
             printf 'Expected tag %s to point to %s, found %s.\n' "$VERSION" "$SOURCE_COMMIT" "$remote_commit" >&2
             exit 1
           fi
-          assets=("$ARCHIVE")
-          if [[ -f manifest.json ]]; then assets+=(main.js manifest.json styles.css); fi
-          if release=$(gh release view "$VERSION" --json isDraft,assets); then
+
+          assets=("$ARCHIVE" main.js manifest.json styles.css SHA256SUMS.txt)
+          if release=$(gh release view "$VERSION" --json isDraft,assets,url 2>/dev/null); then
             missing=()
             for asset in "${assets[@]}"; do
               if ! jq -e --arg asset "$asset" 'any(.assets[]; .name == $asset)' <<< "$release" > /dev/null; then
@@ -159,7 +245,39 @@ jobs:
               gh release edit "$VERSION" --draft=false --target "$SOURCE_COMMIT"
             fi
           else
-            gh release create "$VERSION" "${assets[@]}" "${tag_args[@]}" --title "BookOrbit Library $VERSION" --generate-notes \
-              --notes '下载安装包并解压，把整个 bookorbit-library 文件夹放入仓库的 .obsidian/plugins/。需要 Obsidian 桌面版 1.11.5 或更新版本。'
+            generated=""
+            generated=$(gh api "repos/$GH_REPO/releases/generate-notes" \
+              -f tag_name="$VERSION" \
+              -f target_commitish="$SOURCE_COMMIT" \
+              --jq '.body' 2>/dev/null || true)
+            {
+              echo "## 安装说明"
+              echo ""
+              echo "- **Obsidian 社区插件 / BRAT**：直接使用本 Release 根目录附件（\`main.js\`、\`manifest.json\`、\`styles.css\`）。"
+              echo "- **手动安装**：下载 \`$ARCHIVE\` 并解压，将 \`bookorbit-library\` 文件夹放入仓库的 \`.obsidian/plugins/\`。"
+              echo "- **版本要求**：需要 Obsidian 桌面版 \`$MIN_APP_VERSION\` 或更新版本。"
+              if [[ -n "$generated" ]]; then
+                echo ""
+                echo "$generated"
+              fi
+            } > release-notes.md
+
+            extra_args=()
+            if [[ "$PRERELEASE" == true ]]; then extra_args+=(--prerelease); fi
+            gh release create "$VERSION" "${assets[@]}" "${tag_args[@]}" "${extra_args[@]}" \
+              --title "BookOrbit Library $VERSION" \
+              --notes-file release-notes.md
           fi
-          gh release view "$VERSION" --json url,isDraft,assets
+
+          url=$(gh release view "$VERSION" --json url --jq '.url')
+          {
+            echo "### BookOrbit Library $VERSION 已发布"
+            echo ""
+            echo "- Release: $url"
+            echo "- Commit: \`$SOURCE_COMMIT\`"
+            echo "- Min Obsidian: \`$MIN_APP_VERSION\`"
+            echo ""
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

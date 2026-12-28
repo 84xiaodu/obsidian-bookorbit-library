@@ -2,7 +2,9 @@
   "name": "bookorbit-library",
   "private": true,
   "scripts": {
-    "build": "node build-bookorbit-reader.cjs"
+    "build": "node build-bookorbit-reader.cjs",
+    "test": "node --test test/*.test.js",
+    "version:bump": "node scripts/bump-version.cjs"
   },
   "dependencies": {
     "@zip.js/zip.js": "^2.25.0",

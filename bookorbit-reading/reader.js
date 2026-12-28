@@ -2,12 +2,35 @@ const { ItemView, Menu, Modal, Notice, Setting, TFile, TFolder, normalizePath, s
 const { randomUUID, createHash } = require("crypto");
 const fs = require("fs").promises;
 const path = require("path");
+const {
+  COLORS,
+  COLOR_LABELS,
+  STYLES,
+  EXPORT_START,
+  EXPORT_END,
+  samePosition,
+  cloudPosition,
+  color,
+  remoteMark,
+  markKey,
+  exportNoteName,
+  legacyExportNoteName,
+  buildExportFrontmatter,
+  renderMarkdownExport,
+  formatQuoteForClipboard,
+} = require("./core.js");
 
 const READER = "bookorbit-library-reader";
 const READER_PANEL = "bookorbit-library-reader-panel";
-const COLORS = { yellow: "#FACC15", green: "#4ADE80", blue: "#60A5FA", pink: "#F472B6", purple: "#A78BFA", orange: "#FB923C" };
-const STYLES = { highlight: "高亮", underline: "下划线", strikethrough: "删除线", squiggly: "波浪线" };
-const BUNDLE = () => require("../reader-deps/reader-engines.mjs");
+
+let loadedBundle = null;
+function BUNDLE() {
+  return (loadedBundle ??= require("../reader-deps/reader-engines.mjs"));
+}
+function disposeEngines() {
+  loadedBundle?.disposeEngines?.();
+}
+
 const annotationOperations = new WeakSet();
 const progressOperations = new WeakMap();
 const progressWrites = new WeakMap();
@@ -19,59 +42,49 @@ function automaticProgressAt(api) {
   return Math.max(nextAutomaticProgress.get(api) ?? 0, api.rateLimitUntil ?? 0);
 }
 
-function samePosition(left, right) {
-  left = left?.cfi || left;
-  right = right?.cfi || right;
-  if (left === right) return true;
-  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
-  if ("page" in left || "page" in right) return left.page === right.page && left.offset === right.offset;
-  return left.fraction === right.fraction;
-}
+function extractQuoteContext(doc, range, limit = 40) {
+  const exact = range.toString();
+  const root = doc.body;
+  if (!root) return { exact, prefix: "", suffix: "" };
+  const walker = doc.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */);
+  const startNode = range.startContainer.nodeType === 3 ? range.startContainer : null;
+  const endNode = range.endContainer.nodeType === 3 ? range.endContainer : null;
 
-function cloudPosition(progress, format, local) {
-  if (format === "pdf") {
-    if (progress.page == null) return null;
-    return local?.page === progress.page ? local : { page: progress.page, offset: 0 };
+  let prefix = "";
+  if (startNode) {
+    prefix = startNode.data.slice(0, range.startOffset);
+    walker.currentNode = startNode;
+    while (prefix.length < limit && walker.previousNode()) {
+      prefix = walker.currentNode.data + prefix;
+    }
+    prefix = prefix.slice(-limit);
+  } else {
+    try {
+      const before = range.cloneRange();
+      before.selectNodeContents(root);
+      before.setEnd(range.startContainer, range.startOffset);
+      prefix = before.toString().slice(-limit);
+    } catch { prefix = ""; }
   }
-  if (progress.cfi) return { cfi: progress.cfi, fraction: progress.percentage / 100 };
-  return progress.percentage > 0 ? { fraction: progress.percentage / 100 } : null;
-}
 
-function color(value) {
-  if (Object.hasOwn(COLORS, value)) return COLORS[value];
-  return /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(value) ? value : COLORS.yellow;
-}
+  let suffix = "";
+  if (endNode) {
+    suffix = endNode.data.slice(range.endOffset);
+    walker.currentNode = endNode;
+    while (suffix.length < limit && walker.nextNode()) {
+      suffix += walker.currentNode.data;
+    }
+    suffix = suffix.slice(0, limit);
+  } else {
+    try {
+      const after = range.cloneRange();
+      after.selectNodeContents(root);
+      after.setStart(range.endContainer, range.endOffset);
+      suffix = after.toString().slice(0, limit);
+    } catch { suffix = ""; }
+  }
 
-function pdfPosition(value) {
-  const valid = rect => rect && ["x", "y", "width", "height"].every(key => Number.isFinite(rect[key]))
-    && rect.width > 0 && rect.height > 0;
-  if (!value || !Number.isSafeInteger(value.page) || value.page < 0 || !valid(value.rect) || !Array.isArray(value.rects)) return null;
-  const rects = value.rects.filter(valid);
-  return { page: value.page, rect: value.rect, rects: rects.length ? rects : [value.rect] };
-}
-
-function remoteMark(item) {
-  if (!Number.isSafeInteger(item?.id) || typeof item.text !== "string") throw new Error("BookOrbit 返回了无效的标注。");
-  return {
-    id: item.id,
-    text: item.text,
-    note: typeof item.note === "string" ? item.note : "",
-    color: color(item.color),
-    style: typeof item.style === "string" ? item.style : "highlight",
-    chapterTitle: typeof item.chapterTitle === "string" ? item.chapterTitle : "",
-    cfi: typeof item.cfi === "string" && item.cfi.startsWith("epubcfi(") ? item.cfi : null,
-    pdf: pdfPosition(item.pdf),
-    fileId: item.jumpFileId ?? null,
-    origin: typeof item.origin === "string" ? item.origin : "BookOrbit",
-    date: item.highlightedAt || item.createdAt || "",
-  };
-}
-
-function markKey(mark) {
-  const geometry = mark.pdf?.rects.map(rect => [rect.x, rect.y, rect.width, rect.height].map(value => Number(value.toFixed(2))));
-  return JSON.stringify([
-    mark.fileId, mark.cfi ?? [mark.pdf?.page, geometry], mark.text.trim(), mark.note.trim(), color(mark.color), mark.style,
-  ]);
+  return { exact, prefix, suffix };
 }
 
 class ReadingStore {
@@ -105,10 +118,28 @@ class ReadingStore {
     if (current) this.books = decode(await this.adapter.read(this.path));
   }
 
-  book(settings, id) {
+  bookKey(settings, id) {
     const account = createHash("sha256").update(JSON.stringify([settings.endpoint, settings.accountId])).digest("hex").slice(0, 16);
-    const key = account + ":" + id;
+    return account + ":" + id;
+  }
+
+  book(settings, id) {
+    const key = this.bookKey(settings, id);
     return this.books[key] ??= { positions: {}, remote: [], pending: [] };
+  }
+
+  lastReadAt(settings, id) {
+    if (!settings?.endpoint || !settings?.accountId) return 0;
+    const entry = this.books[this.bookKey(settings, id)];
+    if (!entry) return 0;
+    let latest = Number(entry.lastOpenedAt) || 0;
+    if (entry.progress && typeof entry.progress === "object") {
+      for (const rec of Object.values(entry.progress)) {
+        const edited = Number(rec?.pending?.editedAt) || 0;
+        if (edited > latest) latest = edited;
+      }
+    }
+    return latest;
   }
 
   save() {
@@ -177,7 +208,7 @@ class EpubReader {
   constructor(view) {
     this.view = view;
     this.drawn = new Set();
-    this.wheel = event => this.wheelAtBoundary(event);
+    this.wheel = event => this.handleWheel(event);
   }
 
   async open(bytes, position) {
@@ -196,19 +227,18 @@ class EpubReader {
         try {
           const range = selection.getRangeAt(0);
           const cfi = element.getCFI(detail.index, range);
-          const before = range.cloneRange();
-          before.selectNodeContents(detail.doc.body);
-          before.setEnd(range.startContainer, range.startOffset);
-          const after = range.cloneRange();
-          after.selectNodeContents(detail.doc.body);
-          after.setStart(range.endContainer, range.endOffset);
-          view.selectionChanged({ text, cfi, chapterTitle: element.lastLocation?.tocItem?.label ?? "",
-            quote: { exact: range.toString(), prefix: before.toString().slice(-40), suffix: after.toString().slice(0, 40) } }, selectionPoint(range));
+          const quote = extractQuoteContext(detail.doc, range, 40);
+          view.selectionChanged({
+            text,
+            cfi,
+            chapterTitle: element.lastLocation?.tocItem?.label ?? "",
+            quote,
+          }, selectionPoint(range));
         } catch { view.selectionChanged(null); }
       };
       detail.doc.addEventListener("pointerup", capture);
       detail.doc.addEventListener("keyup", capture);
-      detail.doc.addEventListener("keydown", event => view.handleArrow(event));
+      detail.doc.addEventListener("keydown", event => view.handleKeydown(event));
       detail.doc.addEventListener("wheel", this.wheel, { passive: false });
       detail.doc.addEventListener("contextmenu", event => { capture(); view.selectionMenu(event, detail.doc); });
     });
@@ -217,17 +247,27 @@ class EpubReader {
       const method = ["underline", "strikethrough", "squiggly"].includes(annotation.style) ? annotation.style : "highlight";
       draw(overlays[method] || overlays.highlight, { color: color(annotation.color) });
     });
+    element.addEventListener("show-annotation", ({ detail }) => {
+      const mark = view.marks().find(row => row.cfi === detail.value);
+      if (mark) view.inspectMark(mark);
+    });
     element.addEventListener("create-overlay", () => queueMicrotask(() => this.refreshMarks()));
     element.addEventListener("relocate", ({ detail }) => {
       const label = detail.tocItem?.label;
-      const progress = Number.isFinite(detail.fraction) ? Math.round(detail.fraction * 100) + "%" : "";
-      view.setLocation([label, progress].filter(Boolean).join(" · "), detail.cfi, detail.fraction * 100, detail.reason !== "anchor");
+      const fraction = Number.isFinite(detail.fraction) ? detail.fraction : null;
+      const progress = fraction != null ? Math.round(fraction * 100) + "%" : "";
+      view.setLocation(
+        [label, progress].filter(Boolean).join(" · "),
+        detail.cfi,
+        fraction != null ? fraction * 100 : null,
+        detail.reason !== "anchor",
+      );
       view.selectionChanged(null);
     });
     await element.open(book);
     if (view.closed) { this.close(); return; }
     this.updateAppearance();
-    element.renderer?.setAttribute("max-column-count", "1");
+    element.renderer?.setAttribute("max-column-count", String(view.columns || 1));
     element.renderer?.addEventListener("scroll", () => view.hideSelectionControl());
     element.renderer?.addEventListener("wheel", this.wheel, { passive: false });
     this.setFlow(view.flow);
@@ -268,12 +308,27 @@ class EpubReader {
     if (!renderer) return;
     const root = this.view.root;
     const width = root.ownerDocument.defaultView.getComputedStyle(root).getPropertyValue("--file-line-width").trim();
-    renderer.setAttribute("max-inline-size", /^\d+(?:\.\d+)?px$/.test(width) ? width : "700px");
+    const maxInline = this.view.columns > 1 ? "640px" : (/^\d+(?:\.\d+)?px$/.test(width) ? width : "700px");
+    renderer.setAttribute("max-inline-size", maxInline);
+    renderer.setAttribute("max-column-count", String(this.view.flow === "paginated" ? (this.view.columns || 1) : 1));
     renderer.setStyles?.(epubStyle(this.view));
   }
 
   setFlow(flow) {
-    this.element?.renderer?.setAttribute("flow", flow);
+    const renderer = this.element?.renderer;
+    if (!renderer) return;
+    renderer.setAttribute("flow", flow);
+    renderer.setAttribute("max-column-count", String(flow === "paginated" ? (this.view.columns || 1) : 1));
+  }
+
+  handleWheel(event) {
+    if (event.ctrlKey || event.metaKey) {
+      if (!event.deltaY) return;
+      event.preventDefault();
+      this.view.zoom(event.deltaY < 0 ? 1 : -1);
+      return;
+    }
+    this.wheelAtBoundary(event);
   }
 
   wheelAtBoundary(event) {
@@ -300,6 +355,35 @@ class EpubReader {
     return this.element?.book?.sections[index]?.id;
   }
 
+  async *search(query, signal) {
+    if (!this.element || !query.trim()) return;
+    for await (const result of this.element.search({ query: query.trim() })) {
+      if (signal?.aborted || this.view.closed) return;
+      if (result === "done") break;
+      if (result.subitems?.length) {
+        const chapter = result.label || "";
+        for (const item of result.subitems) {
+          if (signal?.aborted || this.view.closed) return;
+          yield {
+            target: item.cfi,
+            label: chapter,
+            excerpt: item.excerpt,
+          };
+        }
+      } else if (result.cfi) {
+        yield {
+          target: result.cfi,
+          label: "",
+          excerpt: result.excerpt,
+        };
+      }
+    }
+  }
+
+  clearSearch() {
+    this.element?.clearSearch?.();
+  }
+
   refreshMarks() {
     const element = this.element;
     if (!element || this.view.closed) return;
@@ -313,6 +397,7 @@ class EpubReader {
   }
 
   close() {
+    this.element?.clearSearch?.();
     this.element?.close();
     this.element?.remove();
     this.element = null;
@@ -338,12 +423,19 @@ class PdfReader {
   }
 
   async open(bytes, position) {
-    this.task = BUNDLE().openPdf(bytes);
+    const opened = await BUNDLE().openPdf(bytes);
+    if (this.view.closed) {
+      void opened.task.destroy().catch(() => {}).finally(() => opened.dispose());
+      return;
+    }
+    this.task = opened.task;
+    this.disposeWorker = opened.dispose;
     this.doc = await this.task.promise;
     if (this.view.closed) return;
     this.estimate = (await this.doc.getPage(1)).getViewport({ scale: 1 });
     if (this.view.closed) return;
     this.area.addClass("bor-pdf-scroll");
+    this.updateTheme();
     this.stack = this.area.createDiv({ cls: "bor-pdf-stack" });
     const fragment = this.area.ownerDocument.createDocumentFragment();
     for (let index = 1; index <= this.doc.numPages; index++) {
@@ -363,7 +455,13 @@ class PdfReader {
         this.updateViewport();
       });
     };
+    this.onWheel = event => {
+      if (!(event.ctrlKey || event.metaKey) || !event.deltaY) return;
+      event.preventDefault();
+      this.view.zoom(event.deltaY < 0 ? 1 : -1);
+    };
     this.area.addEventListener("scroll", this.onScroll, { passive: true });
+    this.area.addEventListener("wheel", this.onWheel, { passive: false });
     this.observer = new ResizeObserver(() => {
       if (this.view.closed) return;
       if (this.width !== this.area.clientWidth) this.updateAppearance();
@@ -378,6 +476,11 @@ class PdfReader {
     const convert = items => items.map(item => ({ label: item.title, href: item.dest, subitems: convert(item.items || []) }));
     const outline = await this.doc.getOutline().catch(() => null);
     if (outline && !this.view.closed) this.view.setContents(convert(outline));
+  }
+
+  updateTheme() {
+    const dark = Boolean(this.view.plugin.settings.pdfDarkMode) && Boolean(this.view.root.closest(".theme-dark"));
+    this.area.classList.toggle("bor-pdf-dark", dark);
   }
 
   async move(delta) { await this.goTo(this.page + delta); }
@@ -475,6 +578,34 @@ class PdfReader {
     if (!this.view.closed && this.navigation === navigation) this.updateViewport();
   }
 
+  async *search(query, signal) {
+    const needle = query.trim().toLocaleLowerCase();
+    if (!this.doc || !needle) return;
+    for (let pageNum = 1; pageNum <= this.doc.numPages; pageNum++) {
+      if (signal?.aborted || this.view.closed) return;
+      const page = await this.doc.getPage(pageNum);
+      if (signal?.aborted || this.view.closed) return;
+      const content = await page.getTextContent();
+      if (signal?.aborted || this.view.closed) return;
+      const fullText = content.items.map(item => ("str" in item ? item.str : "")).join(" ").replace(/\s+/g, " ");
+      const lower = fullText.toLocaleLowerCase();
+      let pos = 0;
+      while ((pos = lower.indexOf(needle, pos)) !== -1) {
+        const pre = fullText.slice(Math.max(0, pos - 30), pos);
+        const match = fullText.slice(pos, pos + needle.length);
+        const post = fullText.slice(pos + needle.length, pos + needle.length + 50);
+        yield {
+          target: pageNum,
+          label: `第 ${pageNum} 页`,
+          excerpt: { pre, match, post },
+        };
+        pos += needle.length;
+      }
+    }
+  }
+
+  clearSearch() {}
+
   ensure(entry) {
     if (entry.render) return entry.render;
     const revision = ++entry.revision;
@@ -502,7 +633,7 @@ class PdfReader {
     frame.style.setProperty("--total-scale-factor", String(viewport.scale * (page.userUnit || 1)));
     const canvas = frame.createEl("canvas");
     const density = Math.min(this.area.ownerDocument.defaultView.devicePixelRatio || 1, 2,
-      Math.sqrt(4_000_000 / (viewport.width * viewport.height)));
+      Math.sqrt(9_000_000 / Math.max(1, viewport.width * viewport.height)));
     canvas.width = Math.max(1, Math.ceil(viewport.width * density));
     canvas.height = Math.max(1, Math.ceil(viewport.height * density));
     entry.overlay = frame.createDiv({ cls: "bor-pdf-marks", attr: { "aria-hidden": "true" } });
@@ -514,6 +645,7 @@ class PdfReader {
     const capture = () => this.capture(layer, entry);
     layer.addEventListener("pointerup", capture);
     layer.addEventListener("keyup", capture);
+    layer.addEventListener("click", event => this.handleMarkClick(event, layer, entry));
     layer.addEventListener("contextmenu", event => { capture(); this.view.selectionMenu(event, layer.ownerDocument); });
     this.paintMarks(entry);
   }
@@ -550,6 +682,20 @@ class PdfReader {
     } : null, selectionPoint(selection.getRangeAt(0)));
   }
 
+  handleMarkClick(event, layer, entry) {
+    if (!entry.natural || this.view.closed) return;
+    const selection = layer.ownerDocument.getSelection();
+    if (selection?.toString().trim()) return;
+    const box = entry.frame.getBoundingClientRect();
+    if (!box.width || !box.height) return;
+    const x = (event.clientX - box.left) * (entry.natural.width / box.width);
+    const y = (event.clientY - box.top) * (entry.natural.height / box.height);
+    const hit = this.view.marks().find(mark =>
+      mark.pdf && mark.pdf.page === entry.index - 1 && this.view.canLocate(mark)
+      && mark.pdf.rects.some(r => x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height));
+    if (hit) this.view.inspectMark(hit);
+  }
+
   refreshMarks() {
     for (const entry of this.rendering) this.paintMarks(entry);
   }
@@ -561,7 +707,9 @@ class PdfReader {
     for (const mark of this.view.marks()) {
       if (!mark.pdf || mark.pdf.page !== entry.index - 1 || !this.view.canLocate(mark)) continue;
       for (const rect of mark.pdf.rects) {
-        const shape = entry.overlay.createSpan({ cls: "bor-pdf-mark bor-mark-" + (Object.hasOwn(STYLES, mark.style) ? mark.style : "highlight") });
+        const shape = entry.overlay.createSpan({
+          cls: "bor-pdf-mark bor-mark-" + (Object.hasOwn(STYLES, mark.style) ? mark.style : "highlight"),
+        });
         Object.assign(shape.style, {
           left: (rect.x / width * 100) + "%", top: (rect.y / height * 100) + "%",
           width: (rect.width / width * 100) + "%", height: (rect.height / height * 100) + "%",
@@ -574,32 +722,48 @@ class PdfReader {
   close() {
     this.observer?.disconnect();
     if (this.onScroll) this.area.removeEventListener("scroll", this.onScroll);
+    if (this.onWheel) this.area.removeEventListener("wheel", this.onWheel);
     if (this.viewportFrame != null) this.area.ownerDocument.defaultView.cancelAnimationFrame(this.viewportFrame);
     for (const entry of [...this.rendering]) this.discard(entry);
-    if (this.task) void this.task.destroy().catch(() => {});
+    const dispose = this.disposeWorker;
+    this.disposeWorker = null;
+    if (this.task) {
+      void this.task.destroy().catch(() => {}).finally(() => dispose?.());
+      this.task = null;
+    } else {
+      dispose?.();
+    }
   }
 }
 
 class MarkModal extends Modal {
-  constructor(app, selected, save) {
+  constructor(app, selected, save, editing = false) {
     super(app);
-    this.setTitle("添加标注");
+    this.setTitle(editing ? "编辑标注" : "添加标注");
     this.contentEl.createEl("blockquote", { text: selected.text });
     const text = this.contentEl.createEl("textarea", {
-      cls: "bor-note-input", attr: { "aria-label": "笔记", placeholder: "写点笔记（可选）", rows: "4" },
+      cls: "bor-note-input",
+      attr: { "aria-label": "笔记", placeholder: "写点笔记（可选）", rows: "4" },
     });
-    let ink = COLORS.yellow;
-    let style = "highlight";
-    new Setting(this.contentEl).setName("颜色").addDropdown(dropdown => dropdown.addOption("#FACC15", "黄")
-      .addOption("#4ADE80", "绿").addOption("#60A5FA", "蓝").addOption("#F472B6", "粉")
-      .addOption("#A78BFA", "紫").setValue(ink).onChange(value => { ink = value; }));
+    text.value = selected.note || "";
+    let ink = color(selected.color || COLORS.yellow);
+    let style = Object.hasOwn(STYLES, selected.style) ? selected.style : "highlight";
+    new Setting(this.contentEl).setName("颜色").addDropdown(dropdown => {
+      for (const [key, hex] of Object.entries(COLORS)) {
+        dropdown.addOption(hex, COLOR_LABELS[key] || key);
+      }
+      if (!Object.values(COLORS).some(hex => hex.toLowerCase() === ink.toLowerCase())) {
+        dropdown.addOption(ink, ink);
+      }
+      dropdown.setValue(ink).onChange(value => { ink = value; });
+    });
     new Setting(this.contentEl).setName("样式").addDropdown(dropdown => {
       for (const [key, label] of Object.entries(STYLES)) dropdown.addOption(key, label);
       dropdown.setValue(style).onChange(value => { style = value; });
     });
     new Setting(this.contentEl)
       .addButton(control => control.setButtonText("取消").onClick(() => this.close()))
-      .addButton(control => control.setButtonText("保存到本地").setCta().onClick(async () => {
+      .addButton(control => control.setButtonText(editing ? "保存修改" : "保存到本地").setCta().onClick(async () => {
         control.setDisabled(true);
         try {
           await save({ ...selected, color: ink, style, note: text.value.trim() });
@@ -638,7 +802,7 @@ class DeleteMarkModal extends Modal {
   }
 }
 
-function mdText(value) {
+function annotatorMdText(value) {
   return String(value ?? "").replace(/[&<>"'\[\]()*_`~!#|\\%$=]/g, char => `&#${char.charCodeAt(0)};`);
 }
 
@@ -659,12 +823,12 @@ function annotatorBlock(view, mark, local) {
     ...fingerprint && { document: { documentFingerprint: fingerprint, link: [{ href: source }] } },
     ...mark.pdf && { nativePdf: { version: 1, page: mark.pdf.page + 1, units: "document-utf16" } },
   };
-  const words = mdText(quote.exact.replace(/\s+/g, " ").trim());
+  const words = annotatorMdText(quote.exact.replace(/\s+/g, " ").trim());
   const block = [
     ">%%", ">\x60\x60\x60annotation-json", ">" + JSON.stringify(fields), ">\x60\x60\x60", ">%%",
     ">*%%PREFIX%%%%HIGHLIGHT%% ==" + words + "== %%POSTFIX%%*",
     `>%%LINK%%[[#^${id}|show annotation]]`, ">%%COMMENT%%",
-    ...mdText(mark.note).split(/\r?\n/).map(line => ">" + line), ">%%TAGS%%",
+    ...annotatorMdText(mark.note).split(/\r?\n/).map(line => ">" + line), ">%%TAGS%%",
     tags.length ? ">#" + tags.join(" #") : ">", "^" + id,
   ].join("\n");
   return { id, block };
@@ -681,10 +845,15 @@ async function exportMarks(view, compatible = false) {
     if (!item) await vault.createFolder(current);
     else if (!(item instanceof TFolder)) throw new Error("标注目录被同名文件占用。");
   }
-  const account = createHash("sha256").update(JSON.stringify([settings.endpoint, settings.accountId])).digest("hex").slice(0, 10);
-  const path = normalizePath(`${folder}/${book.id} - ${account}${compatible ? " - Annotator" : ""}.md`);
+  const preferredPath = normalizePath(`${folder}/${exportNoteName(book, compatible)}`);
+  const legacyPath = normalizePath(`${folder}/${legacyExportNoteName(book, settings, compatible)}`);
+  const existingLegacy = vault.getAbstractFileByPath(legacyPath);
+  const existingPreferred = vault.getAbstractFileByPath(preferredPath);
+  const notePath = existingPreferred ? preferredPath : existingLegacy ? legacyPath : preferredPath;
+
   if (compatible) {
-    const local = plugin.local.get(book.id);
+    const localEntry = plugin.local.get(book.id);
+    const local = localEntry?.variants?.find(v => v.format === view.format) || localEntry;
     if (!local || local.format !== view.format) throw new Error("先从书架下载这本书，再导出到 Annotator。");
     const rows = view.marks().filter(mark => view.canLocate(mark)).map(mark => annotatorBlock(view, mark, local));
     if (!rows.length) throw new Error("该本地版本没有可导出的定位标注。");
@@ -694,10 +863,10 @@ async function exportMarks(view, compatible = false) {
       for (const row of rows) if (!known.has(row.id)) { blocks.push(row.block); known.add(row.id); }
       return blocks.length ? original.trimEnd() + "\n\n" + blocks.join("\n\n") + "\n" : original;
     };
-    let note = vault.getAbstractFileByPath(path);
+    let note = vault.getAbstractFileByPath(notePath);
     if (!note) {
-      const header = `---\nannotation-target: ${JSON.stringify(local.path)}\nannotation-target-type: ${local.format}\n---\n\n# ${mdText(book.title)}\n`;
-      note = await vault.create(path, append(header));
+      const header = `---\nannotation-target: ${JSON.stringify(local.path)}\nannotation-target-type: ${local.format}\n---\n\n# ${book.title}\n`;
+      note = await vault.create(notePath, append(header));
     } else {
       if (!(note instanceof TFile)) throw new Error("Annotator 笔记的位置已被文件夹占用。");
       await vault.process(note, original => {
@@ -711,28 +880,21 @@ async function exportMarks(view, compatible = false) {
     await plugin.app.workspace.getLeaf("tab").openFile(note);
     return;
   }
-  const start = "<!-- bookorbit-annotations:start -->";
-  const end = "<!-- bookorbit-annotations:end -->";
-  const chunks = [start, "", "# " + mdText(book.title.replace(/\s+/g, " ")), ""];
-  for (const mark of view.marks()) {
-    const where = mark.chapterTitle || (mark.pdf ? "第 " + (mark.pdf.page + 1) + " 页" : "");
-    if (where) chunks.push("### " + mdText(where.replace(/\s+/g, " ")), "");
-    chunks.push(...mdText(mark.text).split(/\r?\n/).map(line => "> " + line), "");
-    if (mark.note) chunks.push(mdText(mark.note), "");
-  }
-  chunks.push(end);
-  const body = chunks.join("\n");
-  let note = vault.getAbstractFileByPath(path);
-  if (!note) note = await vault.create(path, body + "\n");
-  else {
+
+  const body = renderMarkdownExport(book, view.marks());
+  let note = vault.getAbstractFileByPath(notePath);
+  if (!note) {
+    const content = buildExportFrontmatter(book) + "\n\n" + body + "\n";
+    note = await vault.create(notePath, content);
+  } else {
     if (!(note instanceof TFile)) throw new Error("标注笔记的位置已被文件夹占用。");
     await vault.process(note, original => {
-      const from = original.indexOf(start);
-      const to = original.indexOf(end);
-      if (from < 0 || to < from || original.lastIndexOf(start) !== from || original.lastIndexOf(end) !== to) {
+      const from = original.indexOf(EXPORT_START);
+      const to = original.indexOf(EXPORT_END);
+      if (from < 0 || to < from || original.lastIndexOf(EXPORT_START) !== from || original.lastIndexOf(EXPORT_END) !== to) {
         throw new Error("已有同名笔记。请移动它后再导出标注。");
       }
-      return original.slice(0, from) + body + original.slice(to + end.length);
+      return original.slice(0, from) + body + original.slice(to + EXPORT_END.length);
     });
   }
   await plugin.app.workspace.getLeaf("tab").openFile(note);
@@ -745,19 +907,34 @@ class ReaderView extends ItemView {
     this.closed = false;
     this.magnification = 1;
     this.flow = "scrolled";
+    this.columns = 1;
     this.side = "marks";
     this.contents = [];
+    this.searchQuery = "";
+    this.searchResults = [];
+    this.searching = false;
+    this.activeMarkId = null;
   }
 
   getViewType() { return READER; }
   getDisplayText() { return this.book?.title || "BookOrbit 阅读"; }
   getIcon() { return "book-open"; }
-  getState() { return { id: this.book?.id ?? this.requestedId, flow: this.flow, zoom: this.magnification }; }
+  getState() {
+    return {
+      id: this.book?.id ?? this.requestedId,
+      ...(this.requestedFormat ? { format: this.requestedFormat } : {}),
+      flow: this.flow,
+      columns: this.columns,
+      zoom: this.magnification,
+    };
+  }
 
   async setState(state, result) {
     await super.setState(state, result);
     this.requestedId = state?.id;
+    this.requestedFormat = state?.format || null;
     this.flow = state?.flow === "paginated" ? "paginated" : "scrolled";
+    this.columns = state?.columns === 2 ? 2 : 1;
     this.magnification = Number.isFinite(state?.zoom) ? Math.max(0.6, Math.min(2, state.zoom)) : 1;
     if (this.root && !this.book) void this.load(this.requestedId);
   }
@@ -765,13 +942,14 @@ class ReaderView extends ItemView {
   async onOpen() {
     this.contentEl.empty();
     this.addAction("library", "打开 BookOrbit 书架", () => this.plugin.runOpen());
+    this.addAction("search", "书内搜索", () => this.openPanel("search"));
     this.addAction("panel-right", "目录与标注", () => this.openPanel());
     this.addAction("sliders-horizontal", "阅读设置", event => this.optionsMenu(event));
     this.root = this.contentEl.createDiv({ cls: "bor-reader" });
     this.stage = this.root.createDiv({ cls: "bor-reader-stage" });
     this.pageArea = this.stage.createDiv({ cls: "bor-reader-page", attr: { "aria-label": "书籍正文" } });
     this.pageArea.tabIndex = 0;
-    this.pageArea.addEventListener("keydown", event => this.handleArrow(event));
+    this.pageArea.addEventListener("keydown", event => this.handleKeydown(event));
     this.markButton = button(this.stage, "添加标注", "highlighter", () => this.editSelection());
     this.markButton.classList.add("bor-selection-action");
     this.markButton.hidden = true;
@@ -791,12 +969,27 @@ class ReaderView extends ItemView {
         menu.addItem(item => item.setTitle(label).setIcon(flow === "scrolled" ? "scroll-text" : "book-open")
           .setChecked(this.flow === flow).onClick(() => this.changeFlow(flow)));
       }
+      if (this.flow === "paginated") {
+        menu.addItem(item => item.setTitle("宽屏双栏").setIcon("columns-2")
+          .setChecked(this.columns === 2).onClick(() => this.changeColumns(this.columns === 2 ? 1 : 2)));
+      }
+      menu.addSeparator();
+    }
+    if (this.engine && this.format === "pdf") {
+      menu.addItem(item => item.setTitle("PDF 暗色模式适配").setIcon("moon")
+        .setChecked(Boolean(this.plugin.settings.pdfDarkMode))
+        .onClick(async () => {
+          this.plugin.settings.pdfDarkMode = !this.plugin.settings.pdfDarkMode;
+          await this.plugin.saveSettingsOnly();
+          this.plugin.updateReaderThemes();
+        }));
       menu.addSeparator();
     }
     menu.addItem(item => item.setTitle("放大").setIcon("plus").setDisabled(!this.engine).onClick(() => this.zoom(1)));
     menu.addItem(item => item.setTitle("缩小").setIcon("minus").setDisabled(!this.engine).onClick(() => this.zoom(-1)));
     menu.addItem(item => item.setTitle("恢复默认").setIcon("rotate-ccw").setDisabled(!this.engine).onClick(() => this.zoom(0)));
     menu.addSeparator();
+    menu.addItem(item => item.setTitle("书内搜索").setIcon("search").setDisabled(!this.engine).onClick(() => this.openPanel("search")));
     menu.addItem(item => item.setTitle("目录与标注").setIcon("panel-right").onClick(() => this.openPanel()));
     if (this.progressRecord) menu.addItem(item => item.setTitle("同步阅读进度").setIcon("refresh-cw")
       .setDisabled(!this.api?.readProgress || !this.engine || this.syncingProgress)
@@ -816,6 +1009,16 @@ class ReaderView extends ItemView {
     this.selectionChanged(null);
     this.flow = flow;
     this.engine?.setFlow(flow);
+    this.engine?.updateAppearance();
+    if (anchor && this.engine) void this.restoreProgress(anchor).catch(error => this.fail(error));
+    this.plugin.app.workspace.requestSaveLayout?.();
+  }
+
+  changeColumns(columns) {
+    if (this.columns === columns || this.format !== "epub") return;
+    const anchor = this.state?.positions[this.slot];
+    this.columns = columns;
+    this.engine?.updateAppearance();
     if (anchor && this.engine) void this.restoreProgress(anchor).catch(error => this.fail(error));
     this.plugin.app.workspace.requestSaveLayout?.();
   }
@@ -827,20 +1030,32 @@ class ReaderView extends ItemView {
     this.loading = true;
     try {
       const { plugin } = this;
+      // Ensure local vault scan completed (critical when restoring open reader tabs on Obsidian startup).
+      if (plugin.localReady) await plugin.localReady;
+      if (this.closed) return;
       this.settings = plugin.settings;
-      const local = plugin.local.get(id);
+      const localEntry = plugin.local.get(id);
+      const local = this.requestedFormat
+        ? localEntry?.variants?.find(v => v.format === this.requestedFormat)
+        : localEntry;
       const entry = plugin.snapshot?.books.find(book => book.id === id);
       const book = entry || (local && { id, title: local.title, file: null });
       if (!book) throw new Error("找不到此书。请先回到书架同步书库。");
       this.book = book;
       this.leaf.updateHeader?.();
       this.api = plugin.api;
-      this.format = local?.format || book.file?.extension;
+
+      const requestedEdition = this.requestedFormat
+        ? (book.editions || []).find(e => e.extension === this.requestedFormat)
+        : null;
+      this.format = local?.format || requestedEdition?.extension || book.file?.extension;
       const alternatives = (book.editions || []).filter(file => file.extension === this.format);
-      const linkedFile = book.file?.extension === this.format ? book.file.id : alternatives.length === 1 ? alternatives[0].id : null;
+      const linkedFile = requestedEdition?.id
+        ?? (book.file?.extension === this.format ? book.file.id : alternatives.length === 1 ? alternatives[0].id : null);
       if (this.api && entry) this.annotationApi = this.api;
       this.fileId = linkedFile;
       this.state = plugin.reading.book(this.settings, id);
+      this.state.lastOpenedAt = Date.now();
       const slot = linkedFile || this.format || "unknown";
       this.slot = String(slot);
       if (linkedFile && (!local || alternatives.length <= 1)) {
@@ -855,18 +1070,30 @@ class ReaderView extends ItemView {
       this.renderSide();
       if (this.annotationApi) void this.sync(false);
       if (!["epub", "pdf"].includes(this.format)) throw new Error("集成阅读器支持 EPUB 与 PDF。可从侧栏打开 BookOrbit 网页。");
-      const progress = this.resumeProgress();
-      const bytes = local
-        ? await plugin.app.vault.adapter.readBinary(local.path)
-        : await plugin.connected().readBook(book);
-      await progress;
+
+      let bytes;
+      if (local) {
+        // Open local files immediately without blocking on cloud progress timeout.
+        bytes = await plugin.app.vault.adapter.readBinary(local.path);
+      } else {
+        const progress = this.resumeProgress();
+        const edition = requestedEdition || book.file;
+        bytes = await plugin.connected().readBook(book, { edition });
+        await progress;
+      }
       if (this.closed) return;
       this.pageArea.empty();
       this.engine = this.format === "epub" ? new EpubReader(this) : new PdfReader(this);
       await this.engine.open(bytes, this.state.positions[this.slot]);
       if (this.closed) return;
       this.progressReady = true;
-      if (this.progressRecord?.pending) this.scheduleProgress();
+      void this.persist().catch(() => {});
+      if (local) {
+        const openedAt = this.viewPosition;
+        void this.checkCloudProgressInBackground(openedAt);
+      } else if (this.progressRecord?.pending) {
+        this.scheduleProgress();
+      }
       this.previous.disabled = this.next.disabled = false;
       this.renderSide();
     } catch (error) {
@@ -878,15 +1105,39 @@ class ReaderView extends ItemView {
     }
   }
 
+  async checkCloudProgressInBackground(openedPosition) {
+    if (!this.progressRecord || !this.api?.readProgress || this.closed) return;
+    try {
+      const position = await this.exchangeProgress({ resume: true, signal: AbortSignal.timeout(4000) });
+      if (this.closed || !this.engine) return;
+      if (position && !samePosition(position, this.viewPosition)) {
+        if (samePosition(this.viewPosition, openedPosition)) {
+          await this.restoreProgress(position);
+          new Notice("已跳转到 BookOrbit 最新阅读进度。", 3500);
+        }
+      } else if (this.progressRecord?.pending) {
+        this.scheduleProgress();
+      }
+    } catch {
+      // Offline or unreachable: keep local position silently.
+    }
+  }
+
   async onClose() {
     this.closed = true;
+    this.searchController?.abort();
     this.engine?.close();
     this.plugin.readerClosed?.(this);
     if (this.positionTimer) {
       clearTimeout(this.positionTimer);
+      this.positionTimer = null;
       await this.persist().catch(error => new Notice(error.message, 8500));
     }
-    this.scheduleProgress();
+    if (this.progressRecord?.pending) {
+      clearTimeout(this.progressTimer);
+      this.progressTimer = null;
+      this.scheduleProgress(0);
+    }
   }
 
   marks() {
@@ -943,6 +1194,7 @@ class ReaderView extends ItemView {
   scheduleProgress(delay = PROGRESS_BATCH_MS) {
     const api = this.api;
     if (this.progressTimer != null || !this.progressRecord?.pending || !api?.readProgress || api.signal?.aborted || this.progressWriteDenied) return;
+    if (this.settings !== this.plugin.settings) return;
     const wait = Math.max(delay, automaticProgressAt(api) - Date.now());
     const cancel = () => {
       clearTimeout(this.progressTimer);
@@ -975,6 +1227,10 @@ class ReaderView extends ItemView {
 
   async syncProgress(manual = false) {
     if (!this.progressRecord || !this.api?.readProgress) return;
+    if (this.settings !== this.plugin.settings) {
+      if (manual && !this.closed) new Notice("BookOrbit 连接已更改，请重新打开这本书后同步。");
+      return;
+    }
     if (this.syncingProgress) { this.resyncProgress = true; return; }
     this.syncingProgress = true;
     try {
@@ -1004,6 +1260,7 @@ class ReaderView extends ItemView {
   }
 
   async exchangeProgress({ resume = false, manual = false, signal }) {
+    if (this.settings !== this.plugin.settings) return null;
     const record = this.progressRecord;
     if (!resume && !manual && (!record.pending || this.progressWriteDenied)) return null;
     const remember = async (position, pending) => {
@@ -1015,6 +1272,7 @@ class ReaderView extends ItemView {
     };
     const queued = (progressOperations.get(record) ?? Promise.resolve()).catch(() => {}).then(async () => {
       signal.throwIfAborted();
+      if (this.settings !== this.plugin.settings) return null;
       const automatic = !resume && !manual;
       if (automatic) {
         if (!record.pending || this.progressWriteDenied || this.api.signal?.aborted) return null;
@@ -1068,6 +1326,16 @@ class ReaderView extends ItemView {
     return this.plugin.reading.save();
   }
 
+  handleKeydown(event) {
+    if (!this.engine) return;
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      void this.openPanel("search");
+      return;
+    }
+    this.handleArrow(event);
+  }
+
   handleArrow(event) {
     if (!this.engine || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.target?.closest?.("button, input, textarea, select")) return;
@@ -1092,7 +1360,9 @@ class ReaderView extends ItemView {
   }
 
   updateTheme() {
-    if (!this.closed && this.format === "epub") this.engine?.updateAppearance();
+    if (this.closed) return;
+    if (this.format === "epub") this.engine?.updateAppearance();
+    else if (this.format === "pdf") this.engine?.updateTheme?.();
   }
 
   onResize() { this.hideSelectionControl(); }
@@ -1121,6 +1391,7 @@ class ReaderView extends ItemView {
     const frame = document.defaultView.frameElement?.getBoundingClientRect();
     const menu = new Menu();
     menu.addItem(item => item.setTitle("添加标注").setIcon("highlighter").onClick(() => this.editSelection()));
+    menu.addItem(item => item.setTitle("复制引文").setIcon("copy").onClick(() => this.copyMark(this.selected)));
     menu.showAtPosition({ x: event.clientX + (frame?.left ?? 0), y: event.clientY + (frame?.top ?? 0) });
   }
 
@@ -1138,7 +1409,92 @@ class ReaderView extends ItemView {
       this.selectionChanged(null);
       this.updateMarks();
       await this.openPanel("marks");
+      if (this.plugin.settings.autoUploadMarks && this.annotationApi && this.fileId) {
+        void this.sync(true);
+      }
     }).open();
+  }
+
+  editLocalMark(mark) {
+    if (this.closed || !this.state || typeof mark.id !== "string" || this.annotationsBusy) return;
+    new MarkModal(this.plugin.app, mark, async updated => {
+      const target = this.state.pending.find(row => row.id === mark.id);
+      if (!target) throw new Error("该本地标注已不存在。");
+      const snapshot = { color: target.color, style: target.style, note: target.note };
+      target.color = updated.color;
+      target.style = updated.style;
+      target.note = updated.note;
+      try { await this.persist(); }
+      catch (error) {
+        Object.assign(target, snapshot);
+        throw error;
+      }
+      this.updateMarks();
+    }, true).open();
+  }
+
+  inspectMark(mark) {
+    this.activeMarkId = mark.id;
+    if (typeof mark.id === "string") {
+      this.editLocalMark(mark);
+    }
+    void this.openPanel("marks");
+  }
+
+  async copyMark(mark) {
+    const text = formatQuoteForClipboard(this.book, mark);
+    try {
+      await navigator.clipboard.writeText(text);
+      new Notice("已复制引文到剪贴板。", 2500);
+    } catch {
+      new Notice("无法访问剪贴板。", 4000);
+    }
+  }
+
+  async runSearch(query) {
+    this.searchController?.abort();
+    this.searchQuery = query;
+    this.searchResults = [];
+    this.engine?.clearSearch?.();
+    const trimmed = query.trim();
+    if (!trimmed || !this.engine?.search) {
+      this.searching = false;
+      this.renderSide();
+      return;
+    }
+    const controller = new AbortController();
+    this.searchController = controller;
+    this.searching = true;
+    this.renderSide();
+    let lastRender = 0;
+    try {
+      for await (const match of this.engine.search(trimmed, controller.signal)) {
+        if (controller.signal.aborted || this.closed) return;
+        this.searchResults.push(match);
+        const now = Date.now();
+        if (this.searchResults.length <= 15 || now - lastRender > 150) {
+          lastRender = now;
+          this.renderSide();
+        }
+        if (this.searchResults.length >= 200) break;
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) this.fail(error);
+    } finally {
+      if (this.searchController === controller) {
+        this.searching = false;
+        this.renderSide();
+      }
+    }
+  }
+
+  clearSearch() {
+    this.searchController?.abort();
+    this.searchQuery = "";
+    this.searchResults = [];
+    this.searching = false;
+    this.engine?.clearSearch?.();
+    this.renderSide();
   }
 
   sync(upload) {
@@ -1183,10 +1539,10 @@ class ReaderView extends ItemView {
         for (const mark of [...this.state.pending]) {
           if (this.closed || this.settings !== this.plugin.settings) return;
           if (!this.fileId || mark.fileId !== this.fileId || (!mark.pdf && !mark.cfi)) continue;
-          const { text, note, color, style, chapterTitle } = mark;
+          const { text, note, color: ink, style, chapterTitle } = mark;
           const position = mark.pdf ? { pdf: mark.pdf } : { cfi: mark.cfi };
           const result = remoteMark(await this.annotationApi.json(route, {
-            ...position, bookFileId: this.fileId, text, color, style, note, chapterTitle: chapterTitle?.slice(0, 500) || null,
+            ...position, bookFileId: this.fileId, text, color: ink, style, note, chapterTitle: chapterTitle?.slice(0, 500) || null,
           }));
           if (mark.quote) result.quote = mark.quote;
           this.state.remote.unshift(result);
@@ -1303,16 +1659,46 @@ class ReadingPanel extends ItemView {
     this.tabs = this.root.createDiv({ cls: "bor-panel-tabs", attr: { role: "group", "aria-label": "阅读侧栏" } });
     this.markTab = this.tabs.createEl("button", { text: "标注", attr: { type: "button" } });
     this.tocTab = this.tabs.createEl("button", { text: "目录", attr: { type: "button" } });
+    this.searchTab = this.tabs.createEl("button", { text: "搜索", attr: { type: "button" } });
     this.markTab.addEventListener("click", () => this.select("marks"));
     this.tocTab.addEventListener("click", () => this.select("toc"));
+    this.searchTab.addEventListener("click", () => {
+      this.select("search");
+      this.focusSearch();
+    });
     this.tools = this.root.createDiv({ cls: "bor-mark-tools" });
     this.pull = iconButton(this.tools, "读取云端标注", "refresh-cw", () => this.reader?.sync(false));
     this.push = iconButton(this.tools, "上传待同步标注", "upload", () => this.reader?.sync(true));
     this.export = iconButton(this.tools, "导出笔记", "file-text", () => this.exportNotes(false));
     this.annotator = iconButton(this.tools, "导出 Annotator", "file-down", () => this.exportNotes(true));
+
+    this.searchBox = this.root.createDiv({ cls: "bor-panel-search" });
+    this.searchInput = this.searchBox.createEl("input", {
+      attr: { type: "search", placeholder: "输入关键词回车搜索…", "aria-label": "书内搜索" },
+    });
+    this.searchInput.addEventListener("keydown", event => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        void this.reader?.runSearch(this.searchInput.value);
+      } else if (event.key === "Escape") {
+        this.searchInput.value = "";
+        this.reader?.clearSearch();
+      }
+    });
+    this.searchGo = iconButton(this.searchBox, "搜索", "search", () => void this.reader?.runSearch(this.searchInput.value));
+    this.searchClear = iconButton(this.searchBox, "清除搜索", "x", () => {
+      this.searchInput.value = "";
+      this.reader?.clearSearch();
+    });
+
     this.message = this.root.createEl("p", { cls: "bor-panel-status", attr: { role: "status" } });
     this.list = this.root.createDiv({ cls: "bor-mark-list" });
     this.render(this.plugin.panelReader);
+  }
+
+  focusSearch() {
+    this.searchInput?.focus();
+    this.searchInput?.select();
   }
 
   select(tab) {
@@ -1336,27 +1722,77 @@ class ReadingPanel extends ItemView {
     this.title.textContent = reader?.book?.title || "目录与标注";
     this.tabs.hidden = !reader;
     this.tools.hidden = !reader || reader.side !== "marks";
+    this.searchBox.hidden = !reader || reader.side !== "search";
     this.list.empty();
     if (!reader) {
       this.message.hidden = true;
-      this.list.createEl("p", { cls: "bor-panel-muted", text: "打开一本书后，这里会显示目录和标注。" });
+      this.list.createEl("p", { cls: "bor-panel-muted", text: "打开一本书后，这里会显示目录、标注和书内搜索。" });
       return;
     }
-    const showing = reader.side === "marks";
-    this.markTab.setAttribute("aria-pressed", String(showing));
-    this.tocTab.setAttribute("aria-pressed", String(!showing));
+    const side = reader.side || "marks";
+    this.markTab.setAttribute("aria-pressed", String(side === "marks"));
+    this.tocTab.setAttribute("aria-pressed", String(side === "toc"));
+    this.searchTab.setAttribute("aria-pressed", String(side === "search"));
+
     this.pull.disabled = reader.annotationsBusy || !reader.annotationApi;
     this.push.disabled = this.pull.disabled || !reader.fileId || !reader.state?.pending.some(mark => mark.fileId === reader.fileId);
     const marks = reader.marks();
     this.export.disabled = !marks.length;
-    this.annotator.disabled = !reader.book || !this.plugin.local.has(reader.book.id) || !marks.some(mark => reader.canLocate(mark));
-    const progress = reader.deleting ? "正在删除标注…" : reader.syncing ? "正在同步标注…" : reader.syncMessage || "";
-    this.message.textContent = showing ? progress : "";
-    this.message.hidden = !this.message.textContent;
-    if (showing) this.renderMarks(reader, marks);
-    else if (reader.contents.length) this.renderContents(reader, reader.contents, this.list);
-    else this.list.createEl("p", { text: "这本书没有可显示的目录。", cls: "bor-panel-muted" });
+    const localEntry = this.plugin.local.get(reader.book?.id);
+    const hasMatchingLocal = Boolean(localEntry?.variants?.some(v => v.format === reader.format) || localEntry?.format === reader.format);
+    this.annotator.disabled = !reader.book || !hasMatchingLocal || !marks.some(mark => reader.canLocate(mark));
+
+    if (side === "marks") {
+      const progress = reader.deleting ? "正在删除标注…" : reader.syncing ? "正在同步标注…" : reader.syncMessage || "";
+      this.message.textContent = progress;
+      this.message.hidden = !this.message.textContent;
+      this.renderMarks(reader, marks);
+    } else if (side === "toc") {
+      this.message.hidden = true;
+      if (reader.contents.length) this.renderContents(reader, reader.contents, this.list);
+      else this.list.createEl("p", { text: "这本书没有可显示的目录。", cls: "bor-panel-muted" });
+    } else if (side === "search") {
+      if (this.searchInput.value !== reader.searchQuery && document.activeElement !== this.searchInput) {
+        this.searchInput.value = reader.searchQuery || "";
+      }
+      this.searchGo.disabled = !reader.engine;
+      this.searchClear.disabled = !reader.searchQuery && !reader.searchResults.length;
+      const status = reader.searching
+        ? `正在搜索… 已找到 ${reader.searchResults.length} 处`
+        : reader.searchQuery
+          ? `共找到 ${reader.searchResults.length}${reader.searchResults.length >= 200 ? "+" : ""} 处匹配`
+          : "";
+      this.message.textContent = status;
+      this.message.hidden = !status;
+      this.renderSearchResults(reader);
+    }
     this.list.scrollTop = scroll;
+  }
+
+  renderSearchResults(reader) {
+    if (!reader.searchQuery) {
+      this.list.createEl("p", { text: "在上方输入关键词并按回车，即可在当前书籍中全文搜索。", cls: "bor-panel-muted" });
+      return;
+    }
+    if (!reader.searching && !reader.searchResults.length) {
+      this.list.createEl("p", { text: "未找到匹配内容。", cls: "bor-panel-muted" });
+      return;
+    }
+    for (const item of reader.searchResults) {
+      const row = this.list.createEl("button", { cls: "bor-search-hit", attr: { type: "button" } });
+      if (item.label) row.createDiv({ cls: "bor-search-label", text: item.label });
+      const snippet = row.createDiv({ cls: "bor-search-excerpt" });
+      if (item.excerpt && typeof item.excerpt === "object") {
+        if (item.excerpt.pre) snippet.appendText(item.excerpt.pre);
+        if (item.excerpt.match) snippet.createEl("mark", { text: item.excerpt.match });
+        if (item.excerpt.post) snippet.appendText(item.excerpt.post);
+      } else if (typeof item.excerpt === "string") {
+        snippet.setText(item.excerpt);
+      }
+      row.addEventListener("click", () => {
+        void reader.engine?.goTo(item.target).catch(error => reader.fail(error));
+      });
+    }
   }
 
   renderContents(reader, items, parent) {
@@ -1374,7 +1810,9 @@ class ReadingPanel extends ItemView {
   renderMarks(reader, marks) {
     if (!marks.length) this.list.createEl("p", { text: "在正文里选中文字即可添加标注。", cls: "bor-panel-muted" });
     for (const mark of marks) {
-      const card = this.list.createEl("article", { cls: "bor-mark-card" });
+      const card = this.list.createEl("article", {
+        cls: reader.activeMarkId === mark.id ? "bor-mark-card is-active" : "bor-mark-card",
+      });
       card.style.setProperty("--bor-mark-color", color(mark.color));
       const meta = card.createDiv({ cls: "bor-mark-meta" });
       const source = mark.origin === "local" ? "待上传" : ({ web: "BookOrbit", koreader: "KOReader", kobo: "Kobo" }[mark.origin] || "BookOrbit");
@@ -1382,13 +1820,17 @@ class ReadingPanel extends ItemView {
       meta.createSpan({ text: [source, label].filter(Boolean).join(" · ") });
       const actions = meta.createDiv({ cls: "bor-mark-actions" });
       if (reader.engine && reader.canLocate(mark)) iconButton(actions, "定位到原文", "locate-fixed", () => reader.jump(mark));
+      iconButton(actions, "复制引文", "copy", () => void reader.copyMark(mark));
+      if (typeof mark.id === "string") {
+        const edit = iconButton(actions, "编辑标注", "pencil", () => reader.editLocalMark(mark));
+        edit.disabled = reader.annotationsBusy;
+      }
       const remove = iconButton(actions, "删除标注", "trash-2", () => reader.confirmDeleteMark(mark));
       remove.disabled = reader.annotationsBusy;
       card.createEl("blockquote", { text: mark.text });
       if (mark.note) card.createEl("p", { cls: "bor-mark-note", text: mark.note });
     }
   }
-
 }
 
-module.exports = { READER, READER_PANEL, ReaderView, ReadingPanel, ReadingStore };
+module.exports = { READER, READER_PANEL, ReaderView, ReadingPanel, ReadingStore, disposeEngines };
