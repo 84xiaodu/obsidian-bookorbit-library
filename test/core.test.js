@@ -106,6 +106,9 @@ test("apiRequest supports gzip/brotli decompression, size limits, progress, and 
     } else if (req.url === "/redirect") {
       res.writeHead(302, { Location: "https://evil.example.com" });
       res.end();
+    } else if (req.url === "/bad") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ statusCode: 400, message: ["sort.1.field must be a valid sort field"] }));
     }
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -125,12 +128,13 @@ test("apiRequest supports gzip/brotli decompression, size limits, progress, and 
     await assert.rejects(() => core.apiRequest(base + "/bomb", { limit: 1024 }), /超过/);
     await assert.rejects(() => core.apiRequest(base + "/limit"), err => err.status === 429 && err.retryAt > Date.now());
     await assert.rejects(() => core.apiRequest(base + "/redirect"), err => err.status === 302);
+    await assert.rejects(() => core.apiRequest(base + "/bad"), err => err.status === 400 && /valid sort field/.test(err.message));
   } finally {
     await new Promise(resolve => server.close(resolve));
   }
 });
 
-test("BookOrbitApi.list uses deterministic secondary id sort and retries once on mid-sync mutation", async () => {
+test("BookOrbitApi.list uses valid BookOrbit sort fields and retries once on mid-sync mutation", async () => {
   const sortsSeen = [];
   let queryAttempt = 0;
   const controller = new AbortController();
@@ -161,7 +165,6 @@ test("BookOrbitApi.list uses deterministic secondary id sort and retries once on
   assert.equal(queryAttempt, 2);
   assert.deepEqual(sortsSeen[0], [
     { field: "addedAt", dir: "desc" },
-    { field: "id", dir: "desc" },
   ]);
 });
 

@@ -172,8 +172,8 @@ function apiRequest(url, {
     const request = transport.request(url, requestOptions, response => {
       const status = response.statusCode;
       if (status < 200 || status >= 300) {
-        response.destroy();
         if (status === 429) {
+          response.destroy();
           finish(reject, rateLimitError(Date.now() + retryAfterDelay(response.headers["retry-after"], response.headers.date)));
           return;
         }
@@ -182,10 +182,35 @@ function apiRequest(url, {
           403: "BookOrbit 拒绝访问。请检查账号权限，以及 API Key 的书库与下载权限。",
           404: "BookOrbit 找不到此接口或书籍。请核对服务器地址与版本，再同步书库。",
         };
-        const message = explanations[status] || (status >= 300 && status < 400
-          ? "服务器返回了重定向。请使用 BookOrbit 的最终访问地址，并检查反向代理。"
-          : `BookOrbit 请求失败（HTTP ${status}）。`);
-        finish(reject, Object.assign(new Error(message), { status }));
+        if (explanations[status] || (status >= 300 && status < 400)) {
+          response.destroy();
+          const message = explanations[status] || "服务器返回了重定向。请使用 BookOrbit 的最终访问地址，并检查反向代理。";
+          finish(reject, Object.assign(new Error(message), { status }));
+          return;
+        }
+        const errChunks = [];
+        let errBytes = 0;
+        const doneError = () => {
+          let detail = "";
+          try {
+            const parsed = JSON.parse(Buffer.concat(errChunks, errBytes).toString("utf8"));
+            if (typeof parsed?.message === "string" && parsed.message.trim()) detail = parsed.message.trim();
+            else if (Array.isArray(parsed?.message) && parsed.message.length) detail = parsed.message.join("; ");
+          } catch {}
+          const message = detail
+            ? `BookOrbit 请求失败（HTTP ${status}：${detail.slice(0, 200)}）。`
+            : `BookOrbit 请求失败（HTTP ${status}）。`;
+          finish(reject, Object.assign(new Error(message), { status }));
+        };
+        response.on("data", chunk => {
+          if (errBytes < 4096) {
+            const slice = chunk.subarray(0, 4096 - errBytes);
+            errChunks.push(slice);
+            errBytes += slice.length;
+          }
+        });
+        response.on("end", doneError);
+        response.on("error", doneError);
         return;
       }
       const tooLarge = () => new Error(`服务器返回的数据超过 ${limit / 1024 / 1024} MiB。`);
@@ -218,22 +243,15 @@ function apiRequest(url, {
       }
       const chunks = [];
       let received = 0;
+      let responseEnded = false;
+      let streamEnded = false;
       const failStream = error => {
         response.destroy();
         if (stream !== response) stream.destroy();
         finish(reject, error);
       };
-      response.on("error", failStream);
-      if (stream !== response) stream.on("error", failStream);
-      stream.on("data", chunk => {
-        received += chunk.length;
-        if (received > limit) {
-          failStream(tooLarge());
-        } else {
-          chunks.push(chunk);
-        }
-      });
-      stream.on("end", () => {
+      const maybeFinish = () => {
+        if (!streamEnded || !responseEnded) return;
         if (!response.complete) {
           finish(reject, new Error("服务器传输中断，请重试。"));
           return;
@@ -244,6 +262,25 @@ function apiRequest(url, {
           date: response.headers.date,
           mime: String(response.headers["content-type"] || "").split(";")[0].trim().toLowerCase(),
         });
+      };
+      response.on("error", failStream);
+      response.on("end", () => {
+        responseEnded = true;
+        maybeFinish();
+      });
+      if (stream !== response) stream.on("error", failStream);
+      stream.on("data", chunk => {
+        received += chunk.length;
+        if (received > limit) {
+          failStream(tooLarge());
+        } else {
+          chunks.push(chunk);
+        }
+      });
+      stream.on("end", () => {
+        streamEnded = true;
+        if (stream === response) responseEnded = true;
+        maybeFinish();
       });
     });
     request.setTimeout(35_000, () => request.destroy(new Error("连接超时，请检查这台电脑是否能访问 BookOrbit。")));
@@ -422,7 +459,7 @@ class BookOrbitApi {
 
   async page(page, size, signal) {
     const payload = await this.json("/books/query", {
-      sort: [{ field: "addedAt", dir: "desc" }, { field: "id", dir: "desc" }],
+      sort: [{ field: "addedAt", dir: "desc" }],
       pagination: { page, size },
     }, { signal });
     if (!Array.isArray(payload?.items) || !Number.isSafeInteger(payload.total) || payload.total < 0
